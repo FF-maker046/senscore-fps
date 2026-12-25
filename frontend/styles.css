@@ -1051,6 +1051,70 @@ table.data-table {
   border: 1px solid var(--border);
 }
 
+.comp-bar-wrap {
+  margin-top: 10px;
+}
+
+.comp-bar-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  margin-bottom: 5px;
+}
+
+.comp-bar-track {
+  position: relative;
+  height: 8px;
+  border-radius: 999px;
+  background: #0a101b;
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.comp-bar-mid {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: rgba(255, 255, 255, 0.55);
+  z-index: 2;
+}
+
+.comp-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.2s ease, background 0.2s ease;
+}
+
+.comp-bar-ticks {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  color: var(--text-dim);
+  margin-top: 4px;
+}
+
+.cal-rounds-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 8px;
+}
+
+.cal-round-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  color: var(--text-muted);
+  background: rgba(10, 16, 27, 0.72);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+}
+
 /* 响应式 */
 @media (max-width: 1220px) {
   .arena-main-grid { grid-template-columns: 1fr; }

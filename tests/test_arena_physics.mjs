@@ -3,9 +3,11 @@ import assert from "node:assert/strict";
 
 import {
   WEAPONS,
+  analyzeSprayBurst,
   computeMouseDeltaDeg,
   diagnoseSensitivity,
   getRecoilOffsetAtShot,
+  summarizeCalibrationRounds,
 } from "../frontend/js/arena_3d/weapons.js";
 
 test("weapon spray patterns match magazine sizes", () => {
@@ -59,4 +61,81 @@ test("diagnoseSensitivity detects lower / higher / keep accurately", () => {
   });
   assert.equal(dKeep.direction, "keep");
   assert.ok(dKeep.sprayScore >= 95);
+});
+
+function buildBurstSamples(ratio) {
+  return WEAPONS.ak47.pattern.slice(1, 18).map(([yDeg, pDeg], i) => {
+    const reqPitchDeg = -pDeg;
+    const reqYawDeg = yDeg;
+    const userPitchDeg = reqPitchDeg * ratio;
+    const userYawDeg = reqYawDeg * ratio;
+    return {
+      shotIdx: i + 1,
+      reqPitchDeg,
+      reqYawDeg,
+      userPitchDeg,
+      userYawDeg,
+      errPitchDeg: userPitchDeg - reqPitchDeg,
+      errYawDeg: reqYawDeg - userYawDeg,
+    };
+  });
+}
+
+test("analyzeSprayBurst computes least-squares recommendation accurately", () => {
+  // 压不住（只压了 75%）-> 推荐升敏（约 1/0.75 = 1.333，阻尼后约 1.28）
+  const under = analyzeSprayBurst({
+    samples: buildBurstSamples(0.75),
+    weaponId: "ak47",
+    currentSens: 1.0,
+    dpi: 800,
+    mYaw: 0.022,
+  });
+  assert.equal(under.ready, true);
+  assert.equal(under.direction, "higher");
+  assert.equal(under.verticalCompletionPct, 75);
+  assert.ok(under.recommendedSens > 1.2 && under.recommendedSens < 1.35);
+
+  // 压过头（压了 130%）-> 推荐降敏
+  const over = analyzeSprayBurst({
+    samples: buildBurstSamples(1.3),
+    weaponId: "ak47",
+    currentSens: 1.2,
+    dpi: 800,
+    mYaw: 0.022,
+  });
+  assert.equal(over.ready, true);
+  assert.equal(over.direction, "lower");
+  assert.equal(over.verticalCompletionPct, 130);
+  assert.ok(over.recommendedSens < 1.05 && over.recommendedSens > 0.85);
+
+  // 几乎未下拉压枪 -> no_control
+  const none = analyzeSprayBurst({
+    samples: buildBurstSamples(0.05),
+    weaponId: "ak47",
+    currentSens: 1.0,
+  });
+  assert.equal(none.ready, true);
+  assert.equal(none.direction, "no_control");
+
+  // 精准压枪（100%）-> keep
+  const perfect = analyzeSprayBurst({
+    samples: buildBurstSamples(1.0),
+    weaponId: "ak47",
+    currentSens: 1.0,
+  });
+  assert.equal(perfect.ready, true);
+  assert.equal(perfect.direction, "keep");
+  assert.equal(perfect.sprayScore, 100);
+});
+
+test("summarizeCalibrationRounds selects best round and converges", () => {
+  const r1 = analyzeSprayBurst({ samples: buildBurstSamples(0.75), currentSens: 1.0, dpi: 800 });
+  const r2 = analyzeSprayBurst({ samples: buildBurstSamples(0.92), currentSens: 1.2, dpi: 800 });
+  const r3 = analyzeSprayBurst({ samples: buildBurstSamples(0.99), currentSens: 1.26, dpi: 800 });
+  const sum = summarizeCalibrationRounds([r1, r2, r3]);
+  assert.ok(sum !== null);
+  assert.equal(sum.roundCount, 3);
+  assert.equal(sum.bestRound.roundIndex, 3);
+  assert.ok(Math.abs(sum.finalSens - 1.26) < 0.02);
+  assert.ok(sum.improvementScore > 0);
 });

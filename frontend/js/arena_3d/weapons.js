@@ -325,3 +325,224 @@ export function diagnoseSensitivity({ spraySamples = [], flickStats = {}, curren
     detail,
   };
 }
+
+function _clamp(val, min, max) {
+  return Math.max(min, Math.min(max, val));
+}
+
+/**
+ * 基于最小二乘回归反推压枪灵敏度增益
+ * 样本格式：{ shotIdx, reqPitchDeg, reqYawDeg, userPitchDeg, userYawDeg, errYawDeg, errPitchDeg }
+ * - reqPitchDeg = -recoilPitchDeg（负值表示需要向下压）
+ * - reqYawDeg = +recoilYawDeg（注意鼠标向右移 camYaw 减小，因此抵消右偏子弹 +yaw 时 camYaw 需要减小，调用方统一传入同符号 reqYawDeg）
+ */
+export function analyzeSprayBurst({
+  samples = [],
+  weaponId = "ak47",
+  currentSens = 1.0,
+  dpi = 800,
+  mYaw = 0.022,
+}) {
+  const sens = Number(currentSens) > 0 ? Number(currentSens) : 1.0;
+  const dpiVal = Number(dpi) > 0 ? Number(dpi) : 800;
+  const yawCoef = Number(mYaw) > 0 ? Number(mYaw) : 0.022;
+  const cmOf = (s) => 914.4 / (dpiVal * s * yawCoef);
+
+  const validV = samples.filter((s) => Math.abs(Number(s.reqPitchDeg || 0)) >= 0.8);
+  if (validV.length < 4) {
+    return {
+      ready: false,
+      direction: "pending",
+      weaponId,
+      sampleCount: samples.length,
+      currentSens: sens,
+      recommendedSens: sens,
+      recommendedEdpi: Number((sens * dpiVal).toFixed(1)),
+      recommendedCm360: Number(cmOf(sens).toFixed(2)),
+      deltaPct: 0,
+      verticalCompletionPct: 0,
+      horizontalCompletionPct: null,
+      meanPitchErr: 0,
+      meanYawErr: 0,
+      meanRadiusDeg: 0,
+      sprayScore: 0,
+      summary: "有效压枪样本不足",
+      detail: "请连续按住左键扫射至少 6~8 发，并尝试下拉控枪。",
+    };
+  }
+
+  let sumReqP2 = 0;
+  let sumUserP2 = 0;
+  let sumCrossP = 0;
+  for (const s of validV) {
+    const rp = Number(s.reqPitchDeg || 0);
+    const up = Number(s.userPitchDeg || 0);
+    sumReqP2 += rp * rp;
+    sumUserP2 += up * up;
+    sumCrossP += up * rp;
+  }
+
+  let sumErrP = 0;
+  let sumErrY = 0;
+  let sumRad = 0;
+  for (const s of samples) {
+    const ep = Number(s.errPitchDeg || 0);
+    const ey = Number(s.errYawDeg || 0);
+    sumErrP += ep;
+    sumErrY += ey;
+    sumRad += Math.hypot(ey, ep);
+  }
+  const nAll = Math.max(1, samples.length);
+  const meanPitchErr = sumErrP / nAll;
+  const meanYawErr = sumErrY / nAll;
+  const meanRadiusDeg = sumRad / nAll;
+  const sprayScore = Math.max(0, Math.min(100, Math.round(100 - meanRadiusDeg * 18)));
+
+  const verticalCompletion = sumReqP2 > 1e-6 ? sumCrossP / sumReqP2 : 0;
+  const verticalCompletionPct = Math.round(verticalCompletion * 100);
+
+  if (verticalCompletion < 0.15) {
+    return {
+      ready: true,
+      direction: "no_control",
+      weaponId,
+      sampleCount: samples.length,
+      currentSens: sens,
+      recommendedSens: sens,
+      recommendedEdpi: Number((sens * dpiVal).toFixed(1)),
+      recommendedCm360: Number(cmOf(sens).toFixed(2)),
+      deltaPct: 0,
+      verticalCompletionPct,
+      horizontalCompletionPct: null,
+      meanPitchErr: Number(meanPitchErr.toFixed(3)),
+      meanYawErr: Number(meanYawErr.toFixed(3)),
+      meanRadiusDeg: Number(meanRadiusDeg.toFixed(3)),
+      sprayScore,
+      summary: "未检测到明显下拉压枪动作",
+      detail: `当前纵向完成度仅 ${verticalCompletionPct}%，请按平时习惯下拉压枪扫射 8~15 发后再反推灵敏度。`,
+    };
+  }
+
+  const gainY = sumUserP2 > 1e-6 ? sumCrossP / sumUserP2 : 1.0;
+
+  // 横向样本回归（需要进入左右横拉阶段，|reqYaw| >= 0.8 且至少 4 发）
+  const validH = samples.filter((s) => Math.abs(Number(s.reqYawDeg || 0)) >= 0.8);
+  let horizontalCompletionPct = null;
+  let rawGain = gainY;
+  if (validH.length >= 4) {
+    let sumReqY2 = 0;
+    let sumUserY2 = 0;
+    let sumCrossY = 0;
+    for (const s of validH) {
+      const ry = Number(s.reqYawDeg || 0);
+      const uy = Number(s.userYawDeg || 0);
+      sumReqY2 += ry * ry;
+      sumUserY2 += uy * uy;
+      sumCrossY += uy * ry;
+    }
+    if (sumReqY2 > 1e-6) {
+      const hComp = sumCrossY / sumReqY2;
+      horizontalCompletionPct = Math.round(hComp * 100);
+      if (hComp >= 0.2 && sumUserY2 > 0.5) {
+        const gainX = _clamp(sumCrossY / sumUserY2, 0.5, 1.8);
+        rawGain = 0.72 * gainY + 0.28 * gainX;
+      }
+    }
+  }
+
+  // 阻尼限幅避免单次跳变过猛
+  const clamped = _clamp(rawGain, 0.65, 1.45);
+  const dampedGain = 1 + (clamped - 1) * 0.85;
+
+  let direction = "keep";
+  let recommendedSens = sens;
+  let deltaPct = 0;
+  let summary = "当前灵敏度与你的压枪习惯高度匹配";
+  let detail = `纵向压枪完成度 ${verticalCompletionPct}%${horizontalCompletionPct !== null ? ` · 横向 ${horizontalCompletionPct}%` : ""}，散布半径 ${meanRadiusDeg.toFixed(2)}°。`;
+
+  if (Math.abs(dampedGain - 1) >= 0.035) {
+    direction = dampedGain > 1 ? "higher" : "lower";
+    recommendedSens = Number(_clamp(sens * dampedGain, 0.1, 15.0).toFixed(4));
+    deltaPct = Math.round(((recommendedSens - sens) / sens) * 100);
+    const signStr = deltaPct > 0 ? `+${deltaPct}%` : `${deltaPct}%`;
+    if (direction === "higher") {
+      summary = `建议上调灵敏度至 ${recommendedSens.toFixed(4)} (${signStr})`;
+      detail = `你自然下拉幅度偏小（纵向仅压住 ${verticalCompletionPct}%），提升灵敏度后按同样手势即可把弹道稳稳压回中心。`;
+    } else {
+      summary = `建议下调灵敏度至 ${recommendedSens.toFixed(4)} (${signStr})`;
+      detail = `你自然下拉幅度偏大（纵向拉到 ${verticalCompletionPct}% 易压过头），降低灵敏度后控枪更稳更细腻。`;
+    }
+  }
+
+  return {
+    ready: true,
+    direction,
+    weaponId,
+    sampleCount: samples.length,
+    currentSens: sens,
+    recommendedSens,
+    recommendedEdpi: Number((recommendedSens * dpiVal).toFixed(1)),
+    recommendedCm360: Number(cmOf(recommendedSens).toFixed(2)),
+    deltaPct,
+    verticalCompletionPct,
+    horizontalCompletionPct,
+    meanPitchErr: Number(meanPitchErr.toFixed(3)),
+    meanYawErr: Number(meanYawErr.toFixed(3)),
+    meanRadiusDeg: Number(meanRadiusDeg.toFixed(3)),
+    sprayScore,
+    summary,
+    detail,
+  };
+}
+
+/**
+ * 汇总多轮压枪定敏结果，选出综合得分最佳的一轮并给出最终黄金灵敏度
+ */
+export function summarizeCalibrationRounds(rounds = []) {
+  const usable = rounds.filter((r) => r && r.ready && r.direction !== "no_control");
+  if (usable.length === 0) {
+    return null;
+  }
+
+  const scored = usable.map((r, idx) => {
+    const score = Number(r.sprayScore || 0) - Math.abs(Number(r.verticalCompletionPct || 100) - 100) * 0.45;
+    return { ...r, roundIndex: idx + 1, compositeScore: Number(score.toFixed(2)) };
+  });
+
+  scored.sort((a, b) => b.compositeScore - a.compositeScore);
+  const bestRound = scored[0];
+  const latest = usable[usable.length - 1];
+  const first = usable[0];
+
+  // 若最佳轮仍偏离理想区，结合最新一轮回归建议给出最终微调值
+  const baseSens = bestRound.direction === "keep" ? bestRound.currentSens : bestRound.recommendedSens;
+  const finalSens = Number(
+    _clamp(
+      latest.direction !== "keep" ? baseSens * 0.65 + latest.recommendedSens * 0.35 : baseSens,
+      0.1,
+      15.0
+    ).toFixed(4)
+  );
+  const dpiGuess = bestRound.recommendedEdpi && bestRound.recommendedSens > 0
+    ? bestRound.recommendedEdpi / bestRound.recommendedSens
+    : 800;
+  const finalEdpi = Number((finalSens * dpiGuess).toFixed(1));
+  const finalCm360 = Number((914.4 / (dpiGuess * finalSens * 0.022)).toFixed(2));
+  const improvementScore = Number(bestRound.sprayScore || 0) - Number(first.sprayScore || 0);
+
+  let verdict = `推荐黄金灵敏度 ${finalSens.toFixed(4)}（eDPI ${Math.round(finalEdpi)} / ${finalCm360} cm/360°）`;
+  if (bestRound.direction === "keep" && bestRound.sprayScore >= 75) {
+    verdict = `已收敛！黄金灵敏度 ${finalSens.toFixed(4)}，你的控枪匹配度极高`;
+  }
+
+  return {
+    roundCount: usable.length,
+    bestRound,
+    finalSens,
+    finalEdpi,
+    finalCm360,
+    improvementScore,
+    verdict,
+    rankedRounds: scored,
+  };
+}
