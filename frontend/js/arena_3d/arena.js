@@ -1,0 +1,1224 @@
+/* SensCore 3D 实景 CS2 压枪与调敏靶场主控制器 */
+
+import * as THREE from "../../vendor/three.module.min.js";
+import { TacticalAudio } from "./audio.js";
+import { buildRangeScene, createHumanTarget, createWeaponViewModel } from "./models.js";
+import {
+  CS2_VFOV_AWP_1X,
+  CS2_VFOV_AWP_2X,
+  CS2_VFOV_HIP,
+  WEAPON_ORDER,
+  WEAPONS,
+  computeMouseDeltaDeg,
+  diagnoseSensitivity,
+  getRecoilOffsetAtShot,
+} from "./weapons.js";
+
+const DEG2RAD = Math.PI / 180;
+const RAD2DEG = 180 / Math.PI;
+const MAX_BULLET_HOLES = 150;
+
+class Arena3DController {
+  constructor() {
+    this.initialized = false;
+    this.isActiveView = true;
+    this.isLocked = false;
+    this.rafId = null;
+    this.lastFrameTs = 0;
+
+    // 同步自 CS2 工作台的核心参数
+    this.params = {
+      dpi: 800,
+      sensitivity: 1.0,
+      zoom_ratio: 0.818933,
+      m_yaw: 0.022,
+    };
+
+    // 靶场状态
+    this.mode = "spray"; // "spray" | "flick" | "tracking" | "awp_flick"
+    this.weaponId = "ak47";
+    this.wallDist = 15;
+    this.showGuide = true;
+    this.followRecoil = false;
+    this.muted = false;
+
+    // 视角与武器物理
+    this.camYawDeg = 0;
+    this.camPitchDeg = 0;
+    this.scopeLevel = 0; // 0=腰射, 1=AWP 1x, 2=AWP 2x
+    this.ammo = WEAPONS.ak47.magSize;
+    this.reloading = false;
+    this.reloadEndTs = 0;
+    this.firing = false;
+    this.lastShotTs = 0;
+    this.sprayIndex = 0;
+    this.recoilYawDeg = 0;
+    this.recoilPitchDeg = 0;
+    this.viewKickPitch = 0;
+    this.viewKickYaw = 0;
+    this.weaponRecoilZ = 0;
+    this.weaponRecoilPitch = 0;
+    this.flashTimer = 0;
+    this.hitmarkerTimer = 0;
+    this.hitmarkerHead = false;
+    this.sensBannerTimer = 0;
+
+    // 统计与诊断样本
+    this.spraySamples = []; // { errYawDeg, errPitchDeg, shotIdx }
+    this.flickStats = { kills: 0, overshoots: 0, undershoots: 0, headshots: 0, totalHits: 0, totalShots: 0 };
+    this.lastYawSign = 0;
+    this.yawPeakPassedTarget = false;
+    this.activeFlickTargetId = null;
+    this.lastDiagnosis = null;
+
+    // Three.js 对象
+    this.scene = null;
+    this.camera = null;
+    this.renderer = null;
+    this.rangeEnv = null;
+    this.weaponGroup = null;
+    this.weaponModels = {};
+    this.targets = [];
+    this.bulletHoles = [];
+    this.tracers = [];
+    this.sparks = [];
+    this.raycaster = new THREE.Raycaster();
+    this.resizeObserver = null;
+
+    this.audio = new TacticalAudio();
+  }
+
+  init() {
+    const root = document.getElementById("view-arena");
+    if (!root) return;
+    this._renderLayout(root);
+    this._initThree();
+    this._bindUIEvents();
+    this._bindInputEvents();
+    this._applyMode("spray", false);
+    this._updateHud();
+    this._drawScatterCanvas();
+    this._updateDiagnosisUI();
+    this.initialized = true;
+    this.lastFrameTs = performance.now();
+    this._loop(this.lastFrameTs);
+  }
+
+  _renderLayout(root) {
+    root.innerHTML = `
+      <div class="page-header arena-header">
+        <div>
+          <h1 class="page-title">3D 实景 CS2 压枪与调敏靶场</h1>
+          <p class="page-subtitle">离线 WebGL 第一人称靶场 · 1:1 复刻 CS2 鼠标灵敏度公式、真实弹道与爆头判定，不用开游戏直接边打边调</p>
+        </div>
+        <div class="header-actions">
+          <button class="btn btn-ghost" id="arenaClearBtn">清孔 / 重置统计</button>
+          <button class="btn btn-ghost" id="arenaMuteBtn">🔊 音效开</button>
+          <button class="btn btn-amber" id="arenaFullscreenBtn">⛶ 全屏靶场</button>
+        </div>
+      </div>
+
+      <!-- 模式 & 武器 & 靶距快捷条 -->
+      <div class="arena-toolbar">
+        <div class="segmented" id="arenaModeSeg">
+          <button class="seg-btn active" data-mode="spray">自由压枪墙</button>
+          <button class="seg-btn" data-mode="flick">人形靶拉枪</button>
+          <button class="seg-btn" data-mode="tracking">移动跟枪</button>
+          <button class="seg-btn cyan" data-mode="awp_flick">AWP 开镜甩狙</button>
+        </div>
+
+        <div class="segmented" id="arenaWeaponSeg">
+          <button class="seg-btn active" data-w="ak47">1 · AK-47</button>
+          <button class="seg-btn" data-w="m4a4">2 · M4A4</button>
+          <button class="seg-btn" data-w="m4a1s">3 · M4A1-S</button>
+          <button class="seg-btn cyan" data-w="awp">4 · AWP</button>
+        </div>
+
+        <div class="segmented" id="arenaDistSeg">
+          <button class="seg-btn" data-d="10">10m</button>
+          <button class="seg-btn active" data-d="15">15m</button>
+          <button class="seg-btn" data-d="25">25m</button>
+        </div>
+      </div>
+
+      <!-- 主布局：3D 视口 + 右侧实时复盘调敏面板 -->
+      <div class="arena-main-grid">
+        <div class="arena-stage" id="arenaStage">
+          <canvas id="arenaCanvas"></canvas>
+
+          <!-- 顶部半透明 HUD -->
+          <div class="arena-hud-top">
+            <div class="hud-pill mono"><span id="hudWeapon">AK-47</span> · <strong id="hudAmmo">30 / 30</strong></div>
+            <div class="hud-pill mono">Sens <strong id="hudSens" style="color:var(--amber)">1.0000</strong> · eDPI <strong id="hudEdpi">800</strong> · <strong id="hudCm">51.95</strong> cm/360°</div>
+            <div class="hud-pill mono">爆头率 <strong id="hudHsRate" style="color:var(--emerald)">0%</strong> · 击杀 <strong id="hudKills">0</strong></div>
+          </div>
+
+          <!-- 压枪快捷调敏浮动提示 -->
+          <div class="arena-sens-toast hidden mono" id="arenaSensToast"></div>
+
+          <!-- 伤害跳字容器 -->
+          <div class="arena-dmg-layer" id="arenaDmgLayer"></div>
+
+          <!-- AWP 全屏光学狙击镜 -->
+          <div class="awp-scope hidden" id="awpScopeOverlay">
+            <div class="scope-vline"></div>
+            <div class="scope-hline"></div>
+            <div class="scope-dot"></div>
+          </div>
+
+          <!-- 压枪幽灵引导点（青色圈，显示下一发应该压向的位置） -->
+          <div class="recoil-guide hidden" id="recoilGuideDot"></div>
+
+          <!-- CS2 十字准星 -->
+          <div class="crosshair" id="arenaCrosshair">
+            <span class="ch-line ch-top"></span>
+            <span class="ch-line ch-bottom"></span>
+            <span class="ch-line ch-left"></span>
+            <span class="ch-line ch-right"></span>
+            <span class="ch-dot"></span>
+          </div>
+
+          <!-- 命中反馈 Hitmarker -->
+          <div class="hitmarker hidden" id="arenaHitmarker">
+            <span></span><span></span><span></span><span></span>
+          </div>
+
+          <!-- 底部快捷键提示条 -->
+          <div class="arena-hud-bottom">
+            <span><kbd>左键</kbd> 开火/压枪</span>
+            <span><kbd>右键</kbd> AWP开镜</span>
+            <span><kbd>1-4</kbd> 切枪</span>
+            <span><kbd>R</kbd> 换弹清孔</span>
+            <span><kbd>G</kbd> 压枪引导</span>
+            <span><kbd>F</kbd> 准星随弹道</span>
+            <span><kbd>[</kbd> / <kbd>]</kbd> 实时调敏</span>
+            <span><kbd>ESC</kbd> 释放鼠标</span>
+          </div>
+
+          <!-- 未锁定提示遮罩 -->
+          <div class="arena-lock-overlay" id="arenaLockOverlay">
+            <div class="lock-card">
+              <div class="lock-title">点击进入 3D 实景靶场</div>
+              <div class="lock-sub">进入后将锁定原始鼠标位移（1:1 对齐 CS2 灵敏度公式）<br/>按 <kbd>ESC</kbd> 可随时退出锁定 · 按 <kbd>[</kbd> / <kbd>]</kbd> 边打边调</div>
+              <button class="btn btn-amber btn-lg" id="arenaEnterBtn">开始射击训练</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 右侧：实时参数 + 2D 散布复盘 + 智能调敏 -->
+        <div class="stack arena-side">
+          <div class="card">
+            <div class="card-title-row" style="margin-bottom:10px">
+              <h2 class="card-title">实时调敏（双向同步）</h2>
+              <span class="badge badge-amber">1:1 CS2 公式</span>
+            </div>
+            <div class="grid-2" style="gap:10px">
+              <div class="field">
+                <label>DPI</label>
+                <input class="input mono" id="arenaDpiInput" type="number" min="50" max="30000" step="50" value="${this.params.dpi}" />
+              </div>
+              <div class="field">
+                <label>sensitivity</label>
+                <input class="input mono" id="arenaSensInput" type="number" min="0.05" max="20" step="0.01" value="${this.params.sensitivity}" />
+              </div>
+            </div>
+            <div class="row-inline mt-12" style="margin-top:8px">
+              <button class="btn btn-xs btn-ghost" data-anudge="-0.05">-0.05</button>
+              <button class="btn btn-xs btn-ghost" data-anudge="-0.01">-0.01</button>
+              <button class="btn btn-xs btn-ghost" data-anudge="0.01">+0.01</button>
+              <button class="btn btn-xs btn-ghost" data-anudge="0.05">+0.05</button>
+            </div>
+            <div class="grid-2 mt-12" style="gap:10px;margin-top:10px">
+              <div class="field">
+                <label>zoom_ratio</label>
+                <input class="input mono" id="arenaZoomInput" type="number" min="0.1" max="5" step="0.0001" value="${this.params.zoom_ratio}" />
+              </div>
+              <div class="field">
+                <label>m_yaw</label>
+                <input class="input mono" id="arenaMyawInput" type="number" min="0.005" max="0.1" step="0.001" value="${this.params.m_yaw}" />
+              </div>
+            </div>
+            <div class="row-inline mt-12" style="margin-top:8px">
+              <button class="btn btn-xs btn-ghost" id="arenaZoom081Btn">0.818933 (0%MDH)</button>
+              <button class="btn btn-xs btn-ghost" id="arenaZoom10Btn">1.0 (经典)</button>
+              <button class="btn btn-xs btn-amber" id="arenaCopyCmdBtn">复制控制台命令</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title-row" style="margin-bottom:8px">
+              <h2 class="card-title">辅助与开关</h2>
+            </div>
+            <div class="row-inline">
+              <button class="btn btn-sm btn-cyan" id="arenaGuideBtn">✓ 压枪引导圈 (G)</button>
+              <button class="btn btn-sm btn-ghost" id="arenaFollowBtn">准星随弹道 (F)</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-title-row" style="margin-bottom:8px">
+              <h2 class="card-title">2D 弹着点散布复盘</h2>
+              <span class="mono badge badge-cyan" id="arenaSprayScoreBadge">评分 --</span>
+            </div>
+            <canvas id="arenaScatterCanvas" width="260" height="190" class="scatter-canvas"></canvas>
+            <div class="card-hint mono mt-12" id="arenaScatterMeta" style="margin-top:6px">在靶墙连射即可查看压枪偏差分布</div>
+          </div>
+
+          <div class="card" id="arenaDiagCard">
+            <div class="card-title-row" style="margin-bottom:6px">
+              <h2 class="card-title">智能调敏诊断</h2>
+              <span class="badge badge-amber" id="arenaDiagBadge">等待样本</span>
+            </div>
+            <div class="notice" id="arenaDiagBody" style="font-size:12px">先打几组压枪或拉枪目标，这里会自动判断你是否过冲/欠冲或压不住后坐力。</div>
+            <button class="btn btn-emerald mt-12 hidden" id="arenaApplyDiagBtn" style="width:100%">一键应用建议灵敏度</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  _initThree() {
+    const canvas = document.getElementById("arenaCanvas");
+    const stage = document.getElementById("arenaStage");
+    const w = Math.max(320, stage.clientWidth || 860);
+    const h = Math.max(240, stage.clientHeight || 520);
+
+    this.scene = new THREE.Scene();
+    this.camera = new THREE.PerspectiveCamera(CS2_VFOV_HIP, w / h, 0.05, 100);
+    this.camera.rotation.order = "YXZ";
+    this.camera.position.set(0, 1.62, 0);
+    this.scene.add(this.camera);
+
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setSize(w, h, false);
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.08;
+
+    this.rangeEnv = buildRangeScene(this.scene);
+
+    // 挂载第一人称武器组
+    this.weaponGroup = new THREE.Group();
+    this.weaponGroup.position.set(0.24, -0.22, -0.34);
+    this.camera.add(this.weaponGroup);
+
+    for (const wid of WEAPON_ORDER) {
+      const m = createWeaponViewModel(wid);
+      m.root.visible = wid === this.weaponId;
+      this.weaponModels[wid] = m;
+      this.weaponGroup.add(m.root);
+    }
+
+    // 预建 3 个 3D 战术人形靶
+    for (let i = 0; i < 3; i++) {
+      const t = createHumanTarget(i, 100);
+      this.targets.push(t);
+      this.scene.add(t.group);
+    }
+
+    this.resizeObserver = new ResizeObserver(() => this._resize());
+    this.resizeObserver.observe(stage);
+  }
+
+  _resize() {
+    if (!this.renderer || !this.camera) return;
+    const stage = document.getElementById("arenaStage");
+    if (!stage) return;
+    const w = Math.max(320, stage.clientWidth || 860);
+    const h = Math.max(240, stage.clientHeight || 520);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(w, h, false);
+  }
+
+  _bindUIEvents() {
+    document.getElementById("arenaEnterBtn").addEventListener("click", () => this.requestLock());
+    document.getElementById("arenaCanvas").addEventListener("click", () => {
+      if (!this.isLocked) this.requestLock();
+    });
+
+    document.getElementById("arenaModeSeg").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-mode]");
+      if (!btn) return;
+      this._applyMode(btn.dataset.mode, true);
+    });
+
+    document.getElementById("arenaWeaponSeg").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-w]");
+      if (!btn) return;
+      this.switchWeapon(btn.dataset.w);
+    });
+
+    document.getElementById("arenaDistSeg").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-d]");
+      if (!btn) return;
+      this.wallDist = Number(btn.dataset.d);
+      this.rangeEnv.sprayWallGroup.position.z = -this.wallDist;
+      this._clearBulletHoles();
+      document.querySelectorAll("#arenaDistSeg .seg-btn").forEach((b) => {
+        b.classList.toggle("active", Number(b.dataset.d) === this.wallDist);
+      });
+    });
+
+    document.getElementById("arenaClearBtn").addEventListener("click", () => this._resetStats());
+    document.getElementById("arenaMuteBtn").addEventListener("click", () => this.toggleMute());
+    document.getElementById("arenaFullscreenBtn").addEventListener("click", () => this._toggleFullscreen());
+
+    document.getElementById("arenaGuideBtn").addEventListener("click", () => this.toggleGuide());
+    document.getElementById("arenaFollowBtn").addEventListener("click", () => this.toggleFollowRecoil());
+
+    const pushParam = () => {
+      this._updateHud();
+      if (window.CS2Studio && window.CS2Studio.applySettings) {
+        window.CS2Studio.applySettings({
+          dpi: this.params.dpi,
+          sensitivity: this.params.sensitivity,
+          zoom_ratio: this.params.zoom_ratio,
+          zoom_mode: "custom",
+          m_yaw: this.params.m_yaw,
+        });
+      }
+    };
+
+    document.getElementById("arenaDpiInput").addEventListener("input", (e) => {
+      const v = parseFloat(e.target.value);
+      if (v > 0) { this.params.dpi = v; pushParam(); }
+    });
+    document.getElementById("arenaSensInput").addEventListener("input", (e) => {
+      const v = parseFloat(e.target.value);
+      if (v > 0) { this.params.sensitivity = v; pushParam(); }
+    });
+    document.getElementById("arenaZoomInput").addEventListener("input", (e) => {
+      const v = parseFloat(e.target.value);
+      if (v > 0) { this.params.zoom_ratio = v; pushParam(); }
+    });
+    document.getElementById("arenaMyawInput").addEventListener("input", (e) => {
+      const v = parseFloat(e.target.value);
+      if (v > 0) { this.params.m_yaw = v; pushParam(); }
+    });
+
+    document.querySelectorAll("[data-anudge]").forEach((btn) => {
+      btn.addEventListener("click", () => this._nudgeSens(parseFloat(btn.dataset.anudge)));
+    });
+
+    document.getElementById("arenaZoom081Btn").addEventListener("click", () => {
+      this.params.zoom_ratio = 0.818933;
+      document.getElementById("arenaZoomInput").value = "0.818933";
+      pushParam();
+      window.SensAPI.toast("已设为 0% MDH 系数 0.818933", "ok");
+    });
+    document.getElementById("arenaZoom10Btn").addEventListener("click", () => {
+      this.params.zoom_ratio = 1.0;
+      document.getElementById("arenaZoomInput").value = "1.0";
+      pushParam();
+      window.SensAPI.toast("已设为经典 1.0 系数", "ok");
+    });
+    document.getElementById("arenaCopyCmdBtn").addEventListener("click", () => {
+      const cmd = `sensitivity ${this.params.sensitivity}; zoom_sensitivity_ratio ${this.params.zoom_ratio}; m_yaw ${this.params.m_yaw}`;
+      window.SensAPI.copyText(cmd, " CS2 控制台命令");
+    });
+
+    document.getElementById("arenaApplyDiagBtn").addEventListener("click", () => {
+      if (!this.lastDiagnosis || !this.lastDiagnosis.ready) return;
+      this.params.sensitivity = this.lastDiagnosis.suggestedSens;
+      document.getElementById("arenaSensInput").value = this.params.sensitivity;
+      pushParam();
+      this._showSensToast(`已应用建议灵敏度: ${this.params.sensitivity.toFixed(4)}`);
+      window.SensAPI.toast(`已应用并同步至 CS2 工作台: ${this.params.sensitivity.toFixed(4)}`, "ok");
+    });
+  }
+
+  _bindInputEvents() {
+    document.addEventListener("pointerlockchange", () => {
+      const canvas = document.getElementById("arenaCanvas");
+      this.isLocked = document.pointerLockElement === canvas;
+      const overlay = document.getElementById("arenaLockOverlay");
+      if (overlay) overlay.classList.toggle("hidden", this.isLocked);
+      if (!this.isLocked) {
+        this.firing = false;
+      }
+    });
+
+    document.addEventListener("mousemove", (e) => {
+      if (!this.isLocked || !this.isActiveView) return;
+      const scopeFov43 = this._currentScopeFov43();
+      const { dYawDeg, dPitchDeg } = computeMouseDeltaDeg(
+        e.movementX,
+        e.movementY,
+        this.params.sensitivity,
+        this.params.m_yaw,
+        scopeFov43,
+        this.params.zoom_ratio
+      );
+      this.camYawDeg -= dYawDeg;
+      this.camPitchDeg = Math.max(-85, Math.min(85, this.camPitchDeg - dPitchDeg));
+      this._trackFlickOvershoot(dYawDeg);
+    });
+
+    document.addEventListener("mousedown", (e) => {
+      if (!this.isLocked || !this.isActiveView) return;
+      this.audio.unlock();
+      if (e.button === 0) {
+        this.firing = true;
+        this._tryFire();
+      } else if (e.button === 2) {
+        this._cycleScope();
+      }
+    });
+
+    document.addEventListener("mouseup", (e) => {
+      if (e.button === 0) this.firing = false;
+    });
+
+    document.addEventListener("contextmenu", (e) => {
+      if (this.isLocked) e.preventDefault();
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if (!this.isActiveView) return;
+      if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
+
+      if (e.code === "Digit1") this.switchWeapon("ak47");
+      else if (e.code === "Digit2") this.switchWeapon("m4a4");
+      else if (e.code === "Digit3") this.switchWeapon("m4a1s");
+      else if (e.code === "Digit4") this.switchWeapon("awp");
+      else if (e.code === "KeyR") { this._reload(); this._clearBulletHoles(); }
+      else if (e.code === "KeyG") this.toggleGuide();
+      else if (e.code === "KeyF") this.toggleFollowRecoil();
+      else if (e.code === "KeyM") this.toggleMute();
+      else if (e.key === "[") this._nudgeSens(e.shiftKey ? -0.01 : -0.05);
+      else if (e.key === "]") this._nudgeSens(e.shiftKey ? 0.01 : 0.05);
+    });
+  }
+
+  requestLock() {
+    const canvas = document.getElementById("arenaCanvas");
+    if (!canvas) return;
+    this.audio.unlock();
+    try {
+      canvas.requestPointerLock();
+    } catch (_) {}
+  }
+
+  _toggleFullscreen() {
+    const stage = document.getElementById("arenaStage");
+    if (!stage) return;
+    if (!document.fullscreenElement) {
+      stage.requestFullscreen?.().catch(() => {});
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  }
+
+  _currentScopeFov43() {
+    const w = WEAPONS[this.weaponId];
+    if (!w.hasScope || this.scopeLevel === 0) return 90.0;
+    return w.scopeLevels[this.scopeLevel - 1] || 90.0;
+  }
+
+  _cycleScope() {
+    const w = WEAPONS[this.weaponId];
+    if (!w.hasScope) return;
+    this.scopeLevel = (this.scopeLevel + 1) % 3;
+    this.audio.playScope();
+    this._applyCameraFov();
+  }
+
+  _applyCameraFov() {
+    if (!this.camera) return;
+    const isScoped = this.scopeLevel > 0 && WEAPONS[this.weaponId].hasScope;
+    this.camera.fov = this.scopeLevel === 1 ? CS2_VFOV_AWP_1X : this.scopeLevel === 2 ? CS2_VFOV_AWP_2X : CS2_VFOV_HIP;
+    this.camera.updateProjectionMatrix();
+
+    document.getElementById("awpScopeOverlay").classList.toggle("hidden", !isScoped);
+    document.getElementById("arenaCrosshair").classList.toggle("hidden", isScoped);
+    if (this.weaponGroup) this.weaponGroup.visible = !isScoped;
+  }
+
+  switchWeapon(wid) {
+    if (!WEAPONS[wid]) return;
+    this.weaponId = wid;
+    this.scopeLevel = 0;
+    this.reloading = false;
+    this.firing = false;
+    this.sprayIndex = 0;
+    this.ammo = WEAPONS[wid].magSize;
+    this._applyCameraFov();
+
+    for (const k of WEAPON_ORDER) {
+      if (this.weaponModels[k]) this.weaponModels[k].root.visible = k === wid;
+    }
+    document.querySelectorAll("#arenaWeaponSeg .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.w === wid);
+    });
+    this._updateHud();
+  }
+
+  _applyMode(mode, notify = true) {
+    this.mode = mode;
+    document.querySelectorAll("#arenaModeSeg .seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.mode === mode);
+    });
+
+    this.rangeEnv.sprayWallGroup.visible = mode === "spray";
+    document.getElementById("arenaDistSeg").style.opacity = mode === "spray" ? "1" : "0.4";
+    this._clearBulletHoles();
+    this.camYawDeg = 0;
+    this.camPitchDeg = 0;
+    this.sprayIndex = 0;
+    this.recoilYawDeg = 0;
+    this.recoilPitchDeg = 0;
+
+    if (mode === "spray") {
+      this.targets[0].reset(3.2, -this.wallDist + 0.5, 100);
+      this.targets[1].group.visible = false;
+      this.targets[2].group.visible = false;
+      this.targets[1].alive = false;
+      this.targets[2].alive = false;
+    } else if (mode === "flick") {
+      this._spawnFlickTargets();
+    } else if (mode === "tracking") {
+      this.targets[0].reset(0, -16, 400);
+      this.targets[0].strafeSpeed = 4.2;
+      this.targets[1].group.visible = false;
+      this.targets[2].group.visible = false;
+      this.targets[1].alive = false;
+      this.targets[2].alive = false;
+    } else if (mode === "awp_flick") {
+      this.switchWeapon("awp");
+      this._spawnAwpTargets();
+    }
+
+    if (notify) window.SensAPI.toast(`已切换至：${document.querySelector(`#arenaModeSeg [data-mode="${mode}"]`)?.textContent || mode}`, "ok");
+    this._updateHud();
+  }
+
+  _spawnFlickTargets() {
+    const xs = [-4.2, 0.0, 4.2];
+    for (let i = 0; i < 3; i++) {
+      this.targets[i].reset(xs[i] + (Math.random() - 0.5) * 1.4, -(13 + Math.random() * 8), 100);
+    }
+    this._pickNearestFlickTarget();
+  }
+
+  _spawnAwpTargets() {
+    const xs = [-5.5, 0.5, 5.2];
+    for (let i = 0; i < 3; i++) {
+      this.targets[i].reset(xs[i] + (Math.random() - 0.5) * 1.5, -(22 + Math.random() * 11), 100);
+    }
+    this._pickNearestFlickTarget();
+  }
+
+  _respawnSingleTarget(t) {
+    const minZ = this.mode === "awp_flick" ? 21 : 12;
+    const maxZ = this.mode === "awp_flick" ? 34 : 23;
+    let x = (Math.random() - 0.5) * (this.mode === "awp_flick" ? 13 : 9.6);
+    // 尽量避免与已有存活目标重叠
+    for (let tries = 0; tries < 8; tries++) {
+      const overlap = this.targets.some((o) => o !== t && o.alive && Math.abs(o.group.position.x - x) < 1.8);
+      if (!overlap) break;
+      x = (Math.random() - 0.5) * (this.mode === "awp_flick" ? 13 : 9.6);
+    }
+    const z = -(minZ + Math.random() * (maxZ - minZ));
+    const maxHp = this.mode === "tracking" ? 400 : 100;
+    t.reset(x, z, maxHp);
+    this._pickNearestFlickTarget();
+  }
+
+  _pickNearestFlickTarget() {
+    this.activeFlickTargetId = null;
+    this.yawPeakPassedTarget = false;
+    this.lastYawSign = 0;
+    const alive = this.targets.filter((t) => t.alive);
+    if (alive.length > 0) this.activeFlickTargetId = alive[0].id;
+  }
+
+  _trackFlickOvershoot(dYawDeg) {
+    if (this.mode !== "flick" && this.mode !== "awp_flick") return;
+    if (Math.abs(dYawDeg) < 0.02) return;
+    const target = this.targets.find((t) => t.id === this.activeFlickTargetId && t.alive);
+    if (!target) return;
+
+    const targetYawDeg = Math.atan2(-target.group.position.x, -target.group.position.z) * RAD2DEG;
+    const err = this.camYawDeg - targetYawDeg;
+    const sign = err >= 0 ? 1 : -1;
+    if (this.lastYawSign !== 0 && sign !== this.lastYawSign && Math.abs(err) < 8) {
+      this.yawPeakPassedTarget = true;
+    }
+    this.lastYawSign = sign;
+  }
+
+  _reload() {
+    const w = WEAPONS[this.weaponId];
+    if (this.reloading) return;
+    this.reloading = true;
+    this.firing = false;
+    this.scopeLevel = 0;
+    this._applyCameraFov();
+    this.reloadEndTs = performance.now() + w.reloadMs;
+    this.sprayIndex = 0;
+    this.audio.playReload();
+    this._updateHud();
+  }
+
+  _nudgeSens(delta) {
+    const next = Math.max(0.05, Math.min(20, Number((this.params.sensitivity + delta).toFixed(4))));
+    this.params.sensitivity = next;
+    document.getElementById("arenaSensInput").value = next;
+    this._updateHud();
+    this._showSensToast(`sensitivity ${next.toFixed(4)} (${delta > 0 ? "+" : ""}${delta})`);
+    if (window.CS2Studio && window.CS2Studio.applySettings) {
+      window.CS2Studio.applySettings({ sensitivity: next });
+    }
+  }
+
+  _showSensToast(text) {
+    const el = document.getElementById("arenaSensToast");
+    if (!el) return;
+    el.textContent = text;
+    el.classList.remove("hidden");
+    this.sensBannerTimer = 1.6;
+  }
+
+  toggleGuide() {
+    this.showGuide = !this.showGuide;
+    const btn = document.getElementById("arenaGuideBtn");
+    btn.className = `btn btn-sm ${this.showGuide ? "btn-cyan" : "btn-ghost"}`;
+    btn.textContent = `${this.showGuide ? "✓ " : ""}压枪引导圈 (G)`;
+  }
+
+  toggleFollowRecoil() {
+    this.followRecoil = !this.followRecoil;
+    const btn = document.getElementById("arenaFollowBtn");
+    btn.className = `btn btn-sm ${this.followRecoil ? "btn-amber" : "btn-ghost"}`;
+    btn.textContent = `${this.followRecoil ? "✓ " : ""}准星随弹道 (F)`;
+  }
+
+  toggleMute() {
+    this.muted = !this.muted;
+    this.audio.setMuted(this.muted);
+    document.getElementById("arenaMuteBtn").textContent = this.muted ? "🔇 已静音" : "🔊 音效开";
+  }
+
+  _resetStats() {
+    this._clearBulletHoles();
+    this.spraySamples = [];
+    this.flickStats = { kills: 0, overshoots: 0, undershoots: 0, headshots: 0, totalHits: 0, totalShots: 0 };
+    this.sprayIndex = 0;
+    this._drawScatterCanvas();
+    this._updateDiagnosisUI();
+    this._updateHud();
+  }
+
+  _clearBulletHoles() {
+    for (const h of this.bulletHoles) {
+      h.parent?.remove(h);
+      h.geometry?.dispose();
+    }
+    this.bulletHoles = [];
+  }
+
+  _tryFire() {
+    if (this.reloading) return;
+    const w = WEAPONS[this.weaponId];
+    const now = performance.now();
+    if (now - this.lastShotTs < w.fireIntervalMs) return;
+    if (this.ammo <= 0) {
+      this._reload();
+      return;
+    }
+
+    this.lastShotTs = now;
+    this.ammo -= 1;
+    this.flickStats.totalShots += 1;
+
+    // 弹道偏移
+    const shotIdx = this.sprayIndex;
+    const rec = getRecoilOffsetAtShot(this.weaponId, shotIdx);
+    this.recoilYawDeg = rec.yawDeg;
+    this.recoilPitchDeg = rec.pitchDeg;
+    this.sprayIndex = Math.min(w.pattern.length - 1, this.sprayIndex + 1);
+
+    // 武器回弹与镜头震动
+    this.weaponRecoilZ = w.id === "awp" ? 0.14 : 0.065;
+    this.weaponRecoilPitch = w.id === "awp" ? 0.18 : 0.06;
+    this.viewKickPitch = rec.pitchDeg * w.viewpunchRatio * 0.25 + (w.id === "awp" ? 2.2 : 0.25);
+    this.viewKickYaw = rec.yawDeg * w.viewpunchRatio * 0.2;
+    this.flashTimer = 0.045;
+
+    this.audio.playShot(this.weaponId);
+
+    // AWP 开镜后开枪自动短暂退镜模拟拉栓
+    if (w.hasScope && this.scopeLevel > 0) {
+      this.scopeLevel = 0;
+      this._applyCameraFov();
+    }
+
+    // 随机基础散布（AWP 未开镜大散布）
+    const spread = w.hasScope && this.scopeLevel === 0 ? w.hipInaccuracyDeg : w.inaccuracyDeg;
+    const jitterYaw = (Math.random() - 0.5) * 2 * spread;
+    const jitterPitch = (Math.random() - 0.5) * 2 * spread;
+
+    // 计算真实射出方向（相机朝向 + 累计弹道偏移 + 散布）
+    const aimEuler = new THREE.Euler(
+      (this.camPitchDeg + this.recoilPitchDeg + jitterPitch) * DEG2RAD,
+      (this.camYawDeg - this.recoilYawDeg + jitterYaw) * DEG2RAD,
+      0,
+      "YXZ"
+    );
+    const shotDir = new THREE.Vector3(0, 0, -1).applyEuler(aimEuler).normalize();
+    this.raycaster.set(this.camera.position, shotDir);
+
+    // 收集可击中对象
+    const candidates = [];
+    for (const t of this.targets) {
+      if (t.alive) candidates.push(...t.hitMeshes);
+    }
+    if (this.rangeEnv.sprayWallGroup.visible) {
+      candidates.push(this.rangeEnv.wallMesh);
+    }
+
+    const hits = this.raycaster.intersectObjects(candidates, false);
+    const muzzleWorld = new THREE.Vector3();
+    const wm = this.weaponModels[this.weaponId];
+    if (wm) wm.muzzleAnchor.getWorldPosition(muzzleWorld);
+    else muzzleWorld.copy(this.camera.position);
+
+    let endPt = this.camera.position.clone().addScaledVector(shotDir, 45);
+    if (hits.length > 0) {
+      const hit = hits[0];
+      endPt = hit.point.clone();
+
+      if (hit.object.userData && hit.object.userData.isSprayWall) {
+        this._placeBulletHole(hit.point, hit.face.normal, hit.object);
+        this._spawnSparks(hit.point, hit.face.normal, 0xfbbf24);
+
+        // 记录相对于理想靶心红点的角度误差（度）
+        const centerWorld = this.rangeEnv.targetCenterLocal.clone();
+        this.rangeEnv.sprayWallGroup.localToWorld(centerWorld);
+        const dx = hit.point.x - centerWorld.x;
+        const dy = hit.point.y - centerWorld.y;
+        const dz = Math.max(1, Math.abs(hit.point.z - this.camera.position.z));
+        const errYawDeg = Math.atan2(dx, dz) * RAD2DEG;
+        const errPitchDeg = Math.atan2(dy, dz) * RAD2DEG;
+
+        this.spraySamples.push({ errYawDeg, errPitchDeg, shotIdx });
+        if (this.spraySamples.length > 60) this.spraySamples.shift();
+        this._drawScatterCanvas();
+        this._updateDiagnosisUI();
+      } else if (hit.object.userData && hit.object.userData.hitbox) {
+        const { targetId, hitbox } = hit.object.userData;
+        const target = this.targets.find((t) => t.id === targetId && t.alive);
+        if (target) {
+          const isHead = hitbox === "head";
+          const dmg = w.damage[hitbox] || 30;
+          target.setHp(target.hp - dmg);
+          target.flash(isHead);
+          this.flickStats.totalHits += 1;
+          if (isHead) this.flickStats.headshots += 1;
+          this.audio.playHit(isHead);
+          this._triggerHitmarker(isHead);
+          this._spawnSparks(hit.point, shotDir.clone().negate(), isHead ? 0xf43f5e : 0x38bdf8);
+          this._spawnDmgPopup(hit.point, isHead ? `HEAD ${dmg}` : `${dmg}`, isHead);
+
+          if (target.hp <= 0) {
+            target.alive = false;
+            this.flickStats.kills += 1;
+            if (this.mode === "flick" || this.mode === "awp_flick") {
+              if (this.yawPeakPassedTarget) this.flickStats.overshoots += 1;
+              else this.flickStats.undershoots += 1;
+            }
+            this._updateDiagnosisUI();
+            setTimeout(() => {
+              if (this.mode === "spray" && target.id === 0) target.reset(3.2, -this.wallDist + 0.5, 100);
+              else if (this.mode === "flick" || this.mode === "awp_flick" || this.mode === "tracking") this._respawnSingleTarget(target);
+            }, this.mode === "tracking" ? 300 : 120);
+          }
+        }
+      }
+    }
+
+    this._spawnTracer(muzzleWorld, endPt);
+    if (this.ammo === 0) {
+      setTimeout(() => this._reload(), 120);
+    }
+    this._updateHud();
+  }
+
+  _placeBulletHole(worldPoint, normal, wallObj) {
+    const size = this.weaponId === "awp" ? 0.14 : 0.08;
+    const mat = new THREE.MeshBasicMaterial({
+      map: this.rangeEnv.bulletHoleTex,
+      transparent: true,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+    });
+    const hole = new THREE.Mesh(new THREE.PlaneGeometry(size, size), mat);
+    hole.position.copy(worldPoint).addScaledVector(normal, 0.006);
+    hole.rotation.z = Math.random() * Math.PI * 2;
+    this.scene.add(hole);
+    this.bulletHoles.push(hole);
+    if (this.bulletHoles.length > MAX_BULLET_HOLES) {
+      const old = this.bulletHoles.shift();
+      old.parent?.remove(old);
+      old.geometry?.dispose();
+    }
+  }
+
+  _spawnTracer(start, end) {
+    const geo = new THREE.BufferGeometry().setFromPoints([start, end]);
+    const mat = new THREE.LineBasicMaterial({ color: 0xfde68a, transparent: true, opacity: 0.72 });
+    const line = new THREE.Line(geo, mat);
+    this.scene.add(line);
+    this.tracers.push({ line, life: 0.06 });
+  }
+
+  _spawnSparks(point, normal, colorHex) {
+    for (let i = 0; i < 6; i++) {
+      const m = new THREE.Mesh(
+        new THREE.BoxGeometry(0.025, 0.025, 0.025),
+        new THREE.MeshBasicMaterial({ color: colorHex, transparent: true, opacity: 1 })
+      );
+      m.position.copy(point);
+      const vel = normal.clone().multiplyScalar(2.2 + Math.random() * 2.5);
+      vel.x += (Math.random() - 0.5) * 3.0;
+      vel.y += Math.random() * 2.5;
+      vel.z += (Math.random() - 0.5) * 3.0;
+      this.scene.add(m);
+      this.sparks.push({ mesh: m, vel, life: 0.22 + Math.random() * 0.14 });
+    }
+  }
+
+  _triggerHitmarker(isHead) {
+    this.hitmarkerTimer = 0.14;
+    this.hitmarkerHead = isHead;
+    const el = document.getElementById("arenaHitmarker");
+    if (!el) return;
+    el.classList.remove("hidden");
+    el.classList.toggle("headshot", isHead);
+  }
+
+  _spawnDmgPopup(worldPos, text, isHead) {
+    const layer = document.getElementById("arenaDmgLayer");
+    const stage = document.getElementById("arenaStage");
+    if (!layer || !stage || !this.camera) return;
+    const proj = worldPos.clone().project(this.camera);
+    const x = (proj.x * 0.5 + 0.5) * stage.clientWidth;
+    const y = (-proj.y * 0.5 + 0.5) * stage.clientHeight;
+    const el = document.createElement("div");
+    el.className = `dmg-pop mono ${isHead ? "head" : ""}`;
+    el.style.left = `${x}px`;
+    el.style.top = `${y}px`;
+    el.textContent = text;
+    layer.appendChild(el);
+    setTimeout(() => el.remove(), 620);
+  }
+
+  _projectOffsetToScreen(yawDegOffset, pitchDegOffset) {
+    const stage = document.getElementById("arenaStage");
+    if (!stage || !this.camera) return { x: 0, y: 0 };
+    const halfH = stage.clientHeight / 2;
+    const f = halfH / Math.tan((this.camera.fov * DEG2RAD) / 2);
+    const dx = Math.tan(yawDegOffset * DEG2RAD) * f;
+    const dy = -Math.tan(pitchDegOffset * DEG2RAD) * f;
+    return { x: dx, y: dy };
+  }
+
+  _drawScatterCanvas() {
+    const canvas = document.getElementById("arenaScatterCanvas");
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.fillStyle = "#060a11";
+    ctx.fillRect(0, 0, w, h);
+
+    const cx = w / 2;
+    const cy = h / 2;
+    const scale = 18; // px per degree
+
+    // 同心圆参考
+    ctx.strokeStyle = "rgba(148,163,184,0.16)";
+    ctx.lineWidth = 1;
+    for (const deg of [1, 2, 4]) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, deg * scale, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.beginPath();
+    ctx.moveTo(0, cy);
+    ctx.lineTo(w, cy);
+    ctx.moveTo(cx, 0);
+    ctx.lineTo(cx, h);
+    ctx.stroke();
+
+    // 中心红点
+    ctx.fillStyle = "#ef4444";
+    ctx.beginPath();
+    ctx.arc(cx, cy, 3, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 绘制弹着点
+    for (let i = 0; i < this.spraySamples.length; i++) {
+      const s = this.spraySamples[i];
+      const x = Math.max(4, Math.min(w - 4, cx + s.errYawDeg * scale));
+      const y = Math.max(4, Math.min(h - 4, cy - s.errPitchDeg * scale));
+      const dist = Math.hypot(s.errYawDeg, s.errPitchDeg);
+      ctx.fillStyle = dist < 1.2 ? "#10b981" : dist < 2.5 ? "#f59e0b" : "#f43f5e";
+      ctx.beginPath();
+      ctx.arc(x, y, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  _updateDiagnosisUI() {
+    const diag = diagnoseSensitivity({
+      spraySamples: this.spraySamples,
+      flickStats: this.flickStats,
+      currentSens: this.params.sensitivity,
+    });
+    this.lastDiagnosis = diag;
+
+    const scoreBadge = document.getElementById("arenaSprayScoreBadge");
+    if (scoreBadge) {
+      scoreBadge.textContent = diag.sprayScore !== null ? `评分 ${diag.sprayScore}` : "评分 --";
+    }
+    const meta = document.getElementById("arenaScatterMeta");
+    if (meta) {
+      meta.textContent =
+        this.spraySamples.length > 0
+          ? `样本 ${this.spraySamples.length} 发 · 均偏 Y:${diag.meanPitchErr >= 0 ? "+" : ""}${diag.meanPitchErr.toFixed(2)}° · 半径 ${diag.meanRadiusDeg.toFixed(2)}°`
+          : "在靶墙连射即可查看压枪偏差分布";
+    }
+
+    const badge = document.getElementById("arenaDiagBadge");
+    const body = document.getElementById("arenaDiagBody");
+    const btn = document.getElementById("arenaApplyDiagBtn");
+    if (!badge || !body || !btn) return;
+
+    if (!diag.ready) {
+      badge.className = "badge badge-amber";
+      badge.textContent = "等待样本";
+      body.className = "notice";
+      body.textContent = diag.detail;
+      btn.classList.add("hidden");
+      return;
+    }
+
+    if (diag.direction === "keep") {
+      badge.className = "badge badge-emerald";
+      badge.textContent = "区间舒适";
+      body.className = "notice emerald";
+      body.innerHTML = `<strong>${window.SensAPI.esc(diag.summary)}</strong><br/>${window.SensAPI.esc(diag.detail)}`;
+      btn.classList.add("hidden");
+    } else {
+      badge.className = "badge badge-cyan";
+      badge.textContent = diag.direction === "lower" ? "建议降敏" : "建议升敏";
+      body.className = "notice amber";
+      body.innerHTML = `<strong>${window.SensAPI.esc(diag.summary)}</strong><br/>${window.SensAPI.esc(diag.detail)}<br/>推荐：<strong class="mono">${diag.suggestedSens.toFixed(4)}</strong>`;
+      btn.textContent = `一键应用建议值 ${diag.suggestedSens.toFixed(4)}`;
+      btn.classList.remove("hidden");
+    }
+  }
+
+  _updateHud() {
+    const w = WEAPONS[this.weaponId];
+    const edpi = this.params.dpi * this.params.sensitivity;
+    const cm360 = 914.4 / (this.params.dpi * this.params.sensitivity * this.params.m_yaw);
+    const hsRate =
+      this.flickStats.totalHits > 0
+        ? Math.round((this.flickStats.headshots / this.flickStats.totalHits) * 100)
+        : 0;
+
+    const set = (id, text) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = text;
+    };
+    set("hudWeapon", this.reloading ? `${w.name} 换弹中` : w.name);
+    set("hudAmmo", `${this.ammo} / ${w.magSize}`);
+    set("hudSens", this.params.sensitivity.toFixed(4));
+    set("hudEdpi", edpi.toFixed(0));
+    set("hudCm", cm360.toFixed(2));
+    set("hudHsRate", `${hsRate}%`);
+    set("hudKills", String(this.flickStats.kills));
+  }
+
+  _loop(ts) {
+    this.rafId = requestAnimationFrame((t) => this._loop(t));
+    if (!this.isActiveView) return;
+
+    const dt = Math.min(0.05, Math.max(0.001, (ts - this.lastFrameTs) / 1000));
+    this.lastFrameTs = ts;
+    const w = WEAPONS[this.weaponId];
+
+    // 换弹完成
+    if (this.reloading && ts >= this.reloadEndTs) {
+      this.reloading = false;
+      this.ammo = w.magSize;
+      this._updateHud();
+    }
+
+    // 按住左键自动连发
+    if (this.firing && this.isLocked && w.auto && !this.reloading) {
+      this._tryFire();
+    }
+
+    // 后坐力自然回正
+    if (!this.firing || ts - this.lastShotTs > w.fireIntervalMs * 1.45) {
+      const rec = Math.exp(-w.recoveryRate * dt);
+      this.recoilYawDeg *= rec;
+      this.recoilPitchDeg *= rec;
+      if (Math.abs(this.recoilPitchDeg) < 0.08 && Math.abs(this.recoilYawDeg) < 0.08) {
+        this.sprayIndex = 0;
+        this.recoilYawDeg = 0;
+        this.recoilPitchDeg = 0;
+      }
+    }
+
+    // 镜头回弹衰减
+    const kickRec = Math.exp(-14 * dt);
+    this.viewKickPitch *= kickRec;
+    this.viewKickYaw *= kickRec;
+    this.camera.rotation.set(
+      (this.camPitchDeg + this.viewKickPitch) * DEG2RAD,
+      (this.camYawDeg - this.viewKickYaw) * DEG2RAD,
+      0,
+      "YXZ"
+    );
+
+    // 武器后座动画
+    this.weaponRecoilZ *= Math.exp(-16 * dt);
+    this.weaponRecoilPitch *= Math.exp(-14 * dt);
+    const sway = this.reloading ? -0.35 : 0;
+    this.weaponGroup.position.set(0.24, -0.22 + sway * 0.25, -0.34 + this.weaponRecoilZ);
+    this.weaponGroup.rotation.set(this.weaponRecoilPitch + sway, 0, 0);
+
+    // 枪口火焰衰减
+    if (this.flashTimer > 0) {
+      this.flashTimer = Math.max(0, this.flashTimer - dt);
+      const wm = this.weaponModels[this.weaponId];
+      if (wm) {
+        wm.flashMat.opacity = this.flashTimer > 0 ? 0.92 : 0;
+        wm.muzzleFlash.rotation.z += 1.7;
+      }
+    }
+
+    // 移动跟枪模式：3D 人形靶按 CS2 速度急停左右晃动
+    if (this.mode === "tracking") {
+      const t0 = this.targets[0];
+      if (t0 && t0.alive) {
+        t0.strafePhase += dt;
+        if (Math.random() < dt * 0.9) t0.strafeDir *= -1;
+        let nx = t0.group.position.x + t0.strafeDir * t0.strafeSpeed * dt;
+        if (nx < t0.minX) { nx = t0.minX; t0.strafeDir = 1; }
+        if (nx > t0.maxX) { nx = t0.maxX; t0.strafeDir = -1; }
+        t0.group.position.x = nx;
+      }
+    }
+
+    // 目标受击闪红恢复
+    for (const t of this.targets) t.updateFlash(dt);
+
+    // 曳光线与火花更新
+    for (let i = this.tracers.length - 1; i >= 0; i--) {
+      const tr = this.tracers[i];
+      tr.life -= dt;
+      if (tr.life <= 0) {
+        this.scene.remove(tr.line);
+        tr.line.geometry.dispose();
+        tr.line.material.dispose();
+        this.tracers.splice(i, 1);
+      } else {
+        tr.line.material.opacity = tr.life / 0.06;
+      }
+    }
+    for (let i = this.sparks.length - 1; i >= 0; i--) {
+      const sp = this.sparks[i];
+      sp.life -= dt;
+      if (sp.life <= 0) {
+        this.scene.remove(sp.mesh);
+        sp.mesh.geometry.dispose();
+        sp.mesh.material.dispose();
+        this.sparks.splice(i, 1);
+      } else {
+        sp.vel.y -= 9.8 * dt;
+        sp.mesh.position.addScaledVector(sp.vel, dt);
+        sp.mesh.material.opacity = Math.min(1, sp.life * 4);
+      }
+    }
+
+    // Hitmarker 与调敏提示衰减
+    if (this.hitmarkerTimer > 0) {
+      this.hitmarkerTimer -= dt;
+      if (this.hitmarkerTimer <= 0) document.getElementById("arenaHitmarker")?.classList.add("hidden");
+    }
+    if (this.sensBannerTimer > 0) {
+      this.sensBannerTimer -= dt;
+      if (this.sensBannerTimer <= 0) document.getElementById("arenaSensToast")?.classList.add("hidden");
+    }
+
+    // 跟随弹道准星偏移
+    const ch = document.getElementById("arenaCrosshair");
+    if (ch) {
+      if (this.followRecoil) {
+        const off = this._projectOffsetToScreen(this.recoilYawDeg, this.recoilPitchDeg);
+        ch.style.transform = `translate(calc(-50% + ${off.x.toFixed(1)}px), calc(-50% + ${off.y.toFixed(1)}px))`;
+      } else {
+        ch.style.transform = "translate(-50%, -50%)";
+      }
+    }
+
+    // 压枪幽灵引导点：提示下一发应该把准星拉向哪儿
+    const guide = document.getElementById("recoilGuideDot");
+    if (guide) {
+      const show = this.showGuide && !w.hasScope && this.sprayIndex > 0;
+      guide.classList.toggle("hidden", !show);
+      if (show) {
+        const nextRec = getRecoilOffsetAtShot(this.weaponId, this.sprayIndex);
+        const off = this._projectOffsetToScreen(nextRec.counterYawDeg, nextRec.counterPitchDeg);
+        guide.style.transform = `translate(calc(-50% + ${off.x.toFixed(1)}px), calc(-50% + ${off.y.toFixed(1)}px))`;
+      }
+    }
+
+    this.renderer.render(this.scene, this.camera);
+  }
+
+  onViewActive(active) {
+    this.isActiveView = Boolean(active);
+    if (!active && this.isLocked) {
+      document.exitPointerLock?.();
+    }
+    if (active) {
+      this.lastFrameTs = performance.now();
+      this._resize();
+    }
+  }
+
+  syncParams(next) {
+    if (!next) return;
+    if (next.dpi) this.params.dpi = Number(next.dpi);
+    if (next.sensitivity) this.params.sensitivity = Number(next.sensitivity);
+    if (next.zoom_ratio) this.params.zoom_ratio = Number(next.zoom_ratio);
+    if (next.m_yaw) this.params.m_yaw = Number(next.m_yaw);
+    if (!this.initialized) return;
+    const setVal = (id, v) => {
+      const el = document.getElementById(id);
+      if (el && document.activeElement !== el) el.value = v;
+    };
+    setVal("arenaDpiInput", this.params.dpi);
+    setVal("arenaSensInput", this.params.sensitivity);
+    setVal("arenaZoomInput", this.params.zoom_ratio);
+    setVal("arenaMyawInput", this.params.m_yaw);
+    this._updateHud();
+  }
+}
+
+window.Arena3D = new Arena3DController();
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", () => window.Arena3D.init());
+} else {
+  window.Arena3D.init();
+}

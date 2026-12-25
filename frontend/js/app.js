@@ -11,6 +11,9 @@ window.SensApp = (function () {
     document.querySelectorAll(".view").forEach((sec) => {
       sec.classList.toggle("active", sec.id === viewId);
     });
+    if (window.Arena3D && window.Arena3D.onViewActive) {
+      window.Arena3D.onViewActive(viewId === "view-arena");
+    }
     if (window.CalibratorView) {
       window.CalibratorView.onViewActive(viewId === "view-calibrator");
     }
@@ -29,6 +32,9 @@ window.SensApp = (function () {
 
   function onCs2Updated(info) {
     currentCs2 = info;
+    if (window.Arena3D && window.Arena3D.syncParams) {
+      window.Arena3D.syncParams(info);
+    }
   }
 
   async function pollSystemStatus() {

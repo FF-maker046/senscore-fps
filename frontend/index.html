@@ -19,24 +19,28 @@
       </div>
 
       <nav class="nav-list" id="navList">
-        <button class="nav-item active" data-view="view-cs2">
+        <button class="nav-item active" data-view="view-arena">
           <span class="nav-dot dot-amber"></span>
+          <span>3D 实景压枪靶场</span>
+        </button>
+        <button class="nav-item" data-view="view-cs2">
+          <span class="nav-dot dot-cyan"></span>
           <span>CS2 精调工作台</span>
         </button>
         <button class="nav-item" data-view="view-psa">
-          <span class="nav-dot dot-cyan"></span>
+          <span class="nav-dot dot-indigo"></span>
           <span>PSA 7 轮找手感</span>
         </button>
         <button class="nav-item" data-view="view-converter">
-          <span class="nav-dot dot-indigo"></span>
+          <span class="nav-dot dot-emerald"></span>
           <span>跨游戏无损换算</span>
         </button>
         <button class="nav-item" data-view="view-calibrator">
-          <span class="nav-dot dot-emerald"></span>
+          <span class="nav-dot dot-rose"></span>
           <span>任意游戏标定 / DPI</span>
         </button>
         <button class="nav-item" data-view="view-profiles">
-          <span class="nav-dot dot-rose"></span>
+          <span class="nav-dot dot-amber"></span>
           <span>手感库 & 全游戏总表</span>
         </button>
       </nav>
@@ -63,8 +67,11 @@
 
     <!-- 右侧主工作区 -->
     <main class="main-area">
-      <!-- 1. CS2 精调工作台（默认） -->
-      <section class="view active" id="view-cs2"></section>
+      <!-- 0. 3D 实景压枪与调敏靶场（默认首页） -->
+      <section class="view active" id="view-arena"></section>
+
+      <!-- 1. CS2 精调工作台 -->
+      <section class="view" id="view-cs2"></section>
 
       <!-- 2. PSA 7 轮科学找手感 -->
       <section class="view" id="view-psa"></section>
@@ -102,5 +109,6 @@
   <script src="/static/js/calibrator.js"></script>
   <script src="/static/js/profiles.js"></script>
   <script src="/static/js/app.js"></script>
+  <script type="module" src="/static/js/arena_3d/arena.js"></script>
 </body>
 </html>

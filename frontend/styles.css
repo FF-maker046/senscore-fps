@@ -756,7 +756,305 @@ table.data-table {
   gap: 8px;
 }
 
+/* ===== 3D 实景压枪靶场 ===== */
+.arena-header {
+  margin-bottom: 12px;
+}
+
+.arena-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.arena-main-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  gap: 14px;
+  align-items: start;
+}
+
+.arena-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  min-height: 480px;
+  background: #0c1320;
+  border: 1px solid rgba(245, 158, 11, 0.3);
+  border-radius: var(--radius);
+  overflow: hidden;
+  box-shadow: var(--shadow);
+  user-select: none;
+}
+
+.arena-stage:fullscreen {
+  width: 100vw;
+  height: 100vh;
+  aspect-ratio: auto;
+  border-radius: 0;
+  border: none;
+}
+
+#arenaCanvas {
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: crosshair;
+}
+
+.arena-hud-top {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  right: 12px;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  pointer-events: none;
+  z-index: 6;
+}
+
+.hud-pill {
+  background: rgba(7, 11, 18, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  backdrop-filter: blur(6px);
+  border-radius: 999px;
+  padding: 5px 12px;
+  font-size: 12px;
+  color: #e2e8f0;
+}
+
+.arena-hud-bottom {
+  position: absolute;
+  bottom: 10px;
+  left: 12px;
+  right: 12px;
+  display: flex;
+  justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  pointer-events: none;
+  z-index: 6;
+  font-size: 11px;
+  color: rgba(226, 232, 240, 0.85);
+}
+
+.arena-hud-bottom span {
+  background: rgba(7, 11, 18, 0.65);
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  border-radius: 6px;
+  padding: 3px 7px;
+}
+
+.arena-stage kbd {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(245, 158, 11, 0.2);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: #fde68a;
+  font-family: "Consolas", monospace;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.arena-sens-toast {
+  position: absolute;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: rgba(245, 158, 11, 0.92);
+  color: #0b0f17;
+  padding: 6px 14px;
+  border-radius: 999px;
+  font-weight: 700;
+  font-size: 13px;
+  z-index: 10;
+  pointer-events: none;
+}
+
+/* CS2 十字准星 */
+.crosshair {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 24px;
+  height: 24px;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 7;
+}
+.crosshair .ch-line {
+  position: absolute;
+  background: #22ff77;
+  box-shadow: 0 0 2px #000, 0 0 1px #000;
+}
+.crosshair .ch-top { width: 2px; height: 7px; left: 11px; top: 1px; }
+.crosshair .ch-bottom { width: 2px; height: 7px; left: 11px; bottom: 1px; }
+.crosshair .ch-left { height: 2px; width: 7px; top: 11px; left: 1px; }
+.crosshair .ch-right { height: 2px; width: 7px; top: 11px; right: 1px; }
+.crosshair .ch-dot {
+  position: absolute;
+  width: 2px;
+  height: 2px;
+  left: 11px;
+  top: 11px;
+  background: #22ff77;
+}
+
+/* 压枪幽灵引导点 */
+.recoil-guide {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid #22d3ee;
+  background: rgba(34, 211, 238, 0.25);
+  box-shadow: 0 0 10px rgba(34, 211, 238, 0.8);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 6;
+}
+
+/* 命中 Hitmarker */
+.hitmarker {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 22px;
+  height: 22px;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  z-index: 8;
+}
+.hitmarker span {
+  position: absolute;
+  width: 7px;
+  height: 2px;
+  background: #fff;
+  box-shadow: 0 0 4px rgba(0, 0, 0, 0.8);
+}
+.hitmarker.headshot span { background: #f43f5e; box-shadow: 0 0 8px #f43f5e; }
+.hitmarker span:nth-child(1) { top: 3px; left: 1px; transform: rotate(45deg); }
+.hitmarker span:nth-child(2) { top: 3px; right: 1px; transform: rotate(-45deg); }
+.hitmarker span:nth-child(3) { bottom: 3px; left: 1px; transform: rotate(-45deg); }
+.hitmarker span:nth-child(4) { bottom: 3px; right: 1px; transform: rotate(45deg); }
+
+/* AWP 光学狙击镜遮罩 */
+.awp-scope {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 8;
+  background: radial-gradient(circle at center, transparent 0%, transparent 33%, rgba(0, 0, 0, 0.96) 34.5%, #000 100%);
+}
+.awp-scope .scope-vline {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1.5px;
+  background: rgba(0, 0, 0, 0.9);
+  transform: translateX(-50%);
+}
+.awp-scope .scope-hline {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 1.5px;
+  background: rgba(0, 0, 0, 0.9);
+  transform: translateY(-50%);
+}
+.awp-scope .scope-dot {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: #ef4444;
+  transform: translate(-50%, -50%);
+}
+
+/* 伤害跳字 */
+.arena-dmg-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 9;
+  overflow: hidden;
+}
+.dmg-pop {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  color: #f8fafc;
+  font-size: 13px;
+  font-weight: 800;
+  text-shadow: 0 2px 6px rgba(0, 0, 0, 0.9);
+  animation: dmgFloat 0.62s ease-out forwards;
+}
+.dmg-pop.head {
+  color: #fb7185;
+  font-size: 15px;
+}
+@keyframes dmgFloat {
+  from { opacity: 1; transform: translate(-50%, -50%) scale(1.15); }
+  to { opacity: 0; transform: translate(-50%, -180%) scale(0.95); }
+}
+
+/* 进入锁定遮罩 */
+.arena-lock-overlay {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: rgba(7, 11, 18, 0.56);
+  backdrop-filter: blur(3px);
+  z-index: 12;
+}
+.lock-card {
+  text-align: center;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  border-radius: var(--radius);
+  padding: 24px 28px;
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.55);
+}
+.lock-title {
+  font-size: 20px;
+  font-weight: 800;
+  color: #fff;
+  margin-bottom: 8px;
+}
+.lock-sub {
+  font-size: 13px;
+  color: var(--text-muted);
+  line-height: 1.65;
+  margin-bottom: 16px;
+}
+
+.arena-side .card {
+  padding: 14px;
+}
+
+.scatter-canvas {
+  width: 100%;
+  height: auto;
+  display: block;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+}
+
 /* 响应式 */
+@media (max-width: 1220px) {
+  .arena-main-grid { grid-template-columns: 1fr; }
+}
 @media (max-width: 1100px) {
   .grid-cs2-top, .grid-2, .psa-pair { grid-template-columns: 1fr; }
   .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
