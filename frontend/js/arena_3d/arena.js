@@ -7,10 +7,11 @@ import {
   CS2_VFOV_AWP_1X,
   CS2_VFOV_AWP_2X,
   CS2_VFOV_HIP,
+  DEG_PER_PIXEL_1080P,
   WEAPON_ORDER,
   WEAPONS,
   analyzeSprayBurst,
-  computeMouseDeltaDeg,
+  computeSimulatedMouseDeltaDeg,
   diagnoseSensitivity,
   getRecoilOffsetAtShot,
   summarizeCalibrationRounds,
@@ -19,6 +20,7 @@ import {
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
 const MAX_BULLET_HOLES = 150;
+const SIM_DPI_PRESETS = [400, 800, 1600, 3200];
 
 class Arena3DController {
   constructor() {
@@ -28,13 +30,28 @@ class Arena3DController {
     this.rafId = null;
     this.lastFrameTs = 0;
 
-    // 同步自 CS2 工作台的核心参数
+    // 读取用户保存的硬件基准 DPI
+    let savedHwDpi = 800;
+    this._hasSavedHwDpi = false;
+    try {
+      const raw = Number(localStorage.getItem("senscore_hw_dpi"));
+      if (raw > 0) {
+        savedHwDpi = raw;
+        this._hasSavedHwDpi = true;
+      }
+    } catch (_) {}
+
+    // 同步自 CS2 工作台的核心参数（dpi 作为靶场模拟测试 DPI，hardware_dpi 为鼠标驱动实际 DPI）
     this.params = {
-      dpi: 800,
+      hardware_dpi: savedHwDpi,
+      dpi: savedHwDpi,
       sensitivity: 1.0,
       zoom_ratio: 0.818933,
       m_yaw: 0.022,
     };
+
+    // 模拟 DPI 亚计数残差累加器（还原低 DPI 阶梯颗粒感）
+    this.dpiAccum = { x: 0, y: 0 };
 
     // 靶场状态
     this.mode = "calibrate"; // "calibrate" | "spray" | "flick" | "tracking" | "awp_flick"
@@ -162,7 +179,7 @@ class Arena3DController {
           <!-- 顶部半透明 HUD -->
           <div class="arena-hud-top">
             <div class="hud-pill mono"><span id="hudWeapon">AK-47</span> · <strong id="hudAmmo">30 / 30</strong></div>
-            <div class="hud-pill mono">Sens <strong id="hudSens" style="color:var(--amber)">1.0000</strong> · eDPI <strong id="hudEdpi">800</strong> · <strong id="hudCm">51.95</strong> cm/360°</div>
+            <div class="hud-pill mono"><span id="hudDpiTag">DPI 800 (1:1)</span> · Sens <strong id="hudSens" style="color:var(--amber)">1.0000</strong> · eDPI <strong id="hudEdpi">800</strong> · <strong id="hudCm">51.95</strong> cm/360°</div>
             <div class="hud-pill mono">爆头率 <strong id="hudHsRate" style="color:var(--emerald)">0%</strong> · 击杀 <strong id="hudKills">0</strong></div>
           </div>
 
@@ -200,6 +217,7 @@ class Arena3DController {
           <div class="arena-hud-bottom">
             <span><kbd>左键</kbd> 扫射定敏</span>
             <span><kbd>E</kbd> 采纳推荐值</span>
+            <span><kbd>V</kbd> 切换模拟DPI</span>
             <span><kbd>右键</kbd> AWP开镜</span>
             <span><kbd>1-4</kbd> 切枪</span>
             <span><kbd>R</kbd> 换弹清孔</span>
@@ -222,18 +240,35 @@ class Arena3DController {
         <div class="stack arena-side">
           <div class="card">
             <div class="card-title-row" style="margin-bottom:10px">
-              <h2 class="card-title">实时调敏（双向同步）</h2>
-              <span class="badge badge-amber">1:1 CS2 公式</span>
+              <h2 class="card-title">模拟 DPI & 实时调敏</h2>
+              <span class="badge badge-amber">真实缩放速度</span>
             </div>
-            <div class="grid-2" style="gap:10px">
-              <div class="field">
-                <label>DPI</label>
-                <input class="input mono" id="arenaDpiInput" type="number" min="50" max="30000" step="50" value="${this.params.dpi}" />
+
+            <div class="field">
+              <label>鼠标硬件基准 DPI（填鼠标驱动当前实际 DPI）</label>
+              <input class="input mono" id="arenaHwDpiInput" type="number" min="50" max="30000" step="50" value="${this.params.hardware_dpi}" />
+            </div>
+
+            <div class="field mt-12" style="margin-top:9px">
+              <div class="row-inline" style="justify-content:space-between">
+                <label style="margin:0">靶场模拟测试 DPI（按 <kbd>V</kbd> 可直接循环）</label>
+                <button class="btn btn-xs btn-ghost" id="arenaMatchCmBtn" title="保持当前 cm/360° 不变，自动换算 sensitivity">等速换算 sens</button>
               </div>
-              <div class="field">
-                <label>sensitivity</label>
-                <input class="input mono" id="arenaSensInput" type="number" min="0.05" max="20" step="0.01" value="${this.params.sensitivity}" />
+              <div class="row-inline" style="margin-top:4px;gap:6px">
+                <input class="input mono" id="arenaDpiInput" type="number" min="50" max="30000" step="50" style="width:86px" value="${this.params.dpi}" />
+                <div class="segmented" id="arenaSimDpiQuick" style="padding:3px;gap:3px">
+                  ${SIM_DPI_PRESETS.map(
+                    (d) => `<button class="seg-btn ${d === this.params.dpi ? "active" : ""}" style="padding:4px 7px;font-size:11.5px" data-sdpi="${d}">${d}</button>`
+                  ).join("")}
+                </div>
               </div>
+            </div>
+
+            <div class="notice dpi-feel-box" id="arenaDpiFeelInfo">1.00× 硬件速度 · 计算中...</div>
+
+            <div class="field mt-12" style="margin-top:10px">
+              <label>sensitivity（游戏内灵敏度）</label>
+              <input class="input mono" id="arenaSensInput" type="number" min="0.05" max="20" step="0.01" value="${this.params.sensitivity}" />
             </div>
             <div class="row-inline mt-12" style="margin-top:8px">
               <button class="btn btn-xs btn-ghost" data-anudge="-0.05">-0.05</button>
@@ -254,7 +289,10 @@ class Arena3DController {
             <div class="row-inline mt-12" style="margin-top:8px">
               <button class="btn btn-xs btn-ghost" id="arenaZoom081Btn">0.818933 (0%MDH)</button>
               <button class="btn btn-xs btn-ghost" id="arenaZoom10Btn">1.0 (经典)</button>
-              <button class="btn btn-xs btn-amber" id="arenaCopyCmdBtn">复制控制台命令</button>
+            </div>
+            <div class="stack" style="gap:6px;margin-top:8px">
+              <button class="btn btn-xs btn-amber" id="arenaCopyCmdBtn" style="width:100%">复制模拟档 CS2 命令</button>
+              <button class="btn btn-xs btn-cyan hidden" id="arenaCopyHwEqCmdBtn" style="width:100%">复制免改鼠标驱动等效命令</button>
             </div>
           </div>
 
@@ -417,9 +455,41 @@ class Arena3DController {
       }
     };
 
+    document.getElementById("arenaHwDpiInput").addEventListener("input", (e) => {
+      const v = parseFloat(e.target.value);
+      if (v > 0) {
+        this.params.hardware_dpi = v;
+        this._hasSavedHwDpi = true;
+        this.dpiAccum = { x: 0, y: 0 };
+        try { localStorage.setItem("senscore_hw_dpi", String(v)); } catch (_) {}
+        this._updateHud();
+      }
+    });
     document.getElementById("arenaDpiInput").addEventListener("input", (e) => {
       const v = parseFloat(e.target.value);
-      if (v > 0) { this.params.dpi = v; pushParam(); }
+      if (v > 0) {
+        this.params.dpi = v;
+        this.dpiAccum = { x: 0, y: 0 };
+        this._syncSimDpiActive();
+        pushParam();
+      }
+    });
+    document.getElementById("arenaSimDpiQuick").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-sdpi]");
+      if (!btn) return;
+      this._setSimDpi(parseFloat(btn.dataset.sdpi), true);
+    });
+    document.getElementById("arenaMatchCmBtn").addEventListener("click", () => {
+      // 等速换算：保持当前物理 cm/360° 不变，把 sensitivity 折算到硬件基准 DPI
+      const eqSens = Number((this.params.sensitivity * (this.params.dpi / this.params.hardware_dpi)).toFixed(4));
+      this.params.dpi = this.params.hardware_dpi;
+      this.params.sensitivity = eqSens;
+      this.dpiAccum = { x: 0, y: 0 };
+      document.getElementById("arenaDpiInput").value = this.params.dpi;
+      document.getElementById("arenaSensInput").value = this.params.sensitivity;
+      this._syncSimDpiActive();
+      pushParam();
+      window.SensAPI.toast(`已等速换算至 ${this.params.hardware_dpi} DPI × ${eqSens.toFixed(4)}`, "ok");
     });
     document.getElementById("arenaSensInput").addEventListener("input", (e) => {
       const v = parseFloat(e.target.value);
@@ -452,7 +522,12 @@ class Arena3DController {
     });
     document.getElementById("arenaCopyCmdBtn").addEventListener("click", () => {
       const cmd = `sensitivity ${this.params.sensitivity}; zoom_sensitivity_ratio ${this.params.zoom_ratio}; m_yaw ${this.params.m_yaw}`;
-      window.SensAPI.copyText(cmd, " CS2 控制台命令");
+      window.SensAPI.copyText(cmd, `模拟档 (${this.params.dpi} DPI) CS2 命令`);
+    });
+    document.getElementById("arenaCopyHwEqCmdBtn").addEventListener("click", () => {
+      const eqSens = Number((this.params.sensitivity * (this.params.dpi / this.params.hardware_dpi)).toFixed(4));
+      const cmd = `sensitivity ${eqSens}; zoom_sensitivity_ratio ${this.params.zoom_ratio}; m_yaw ${this.params.m_yaw}`;
+      window.SensAPI.copyText(cmd, `免改驱动等效 (${this.params.hardware_dpi} DPI) CS2 命令`);
     });
 
     document.getElementById("arenaApplyDiagBtn").addEventListener("click", () => {
@@ -482,14 +557,17 @@ class Arena3DController {
     document.addEventListener("mousemove", (e) => {
       if (!this.isLocked || !this.isActiveView) return;
       const scopeFov43 = this._currentScopeFov43();
-      const { dYawDeg, dPitchDeg } = computeMouseDeltaDeg(
-        e.movementX,
-        e.movementY,
-        this.params.sensitivity,
-        this.params.m_yaw,
+      const { dYawDeg, dPitchDeg } = computeSimulatedMouseDeltaDeg({
+        movementX: e.movementX,
+        movementY: e.movementY,
+        hardwareDpi: this.params.hardware_dpi,
+        simDpi: this.params.dpi,
+        sensitivity: this.params.sensitivity,
+        mYaw: this.params.m_yaw,
         scopeFov43,
-        this.params.zoom_ratio
-      );
+        zoomRatio: this.params.zoom_ratio,
+        accum: this.dpiAccum,
+      });
       this.camYawDeg -= dYawDeg;
       this.camPitchDeg = Math.max(-85, Math.min(85, this.camPitchDeg - dPitchDeg));
       this._trackFlickOvershoot(dYawDeg);
@@ -527,6 +605,7 @@ class Arena3DController {
       else if (e.code === "Digit4") this.switchWeapon("awp");
       else if (e.code === "KeyR") { this._finalizeBurstIfReady(); this._reload(); this._clearBulletHoles(); }
       else if (e.code === "KeyE") this._acceptRecommendedSens();
+      else if (e.code === "KeyV") this._cycleSimDpi();
       else if (e.code === "KeyG") this.toggleGuide();
       else if (e.code === "KeyF") this.toggleFollowRecoil();
       else if (e.code === "KeyM") this.toggleMute();
@@ -1333,14 +1412,54 @@ class Arena3DController {
     btn.classList.add("hidden");
   }
 
+  _syncSimDpiActive() {
+    document.querySelectorAll("#arenaSimDpiQuick .seg-btn").forEach((b) => {
+      b.classList.toggle("active", parseFloat(b.dataset.sdpi) === this.params.dpi);
+    });
+  }
+
+  _setSimDpi(newDpi, syncToStudio = true) {
+    if (!(newDpi > 0)) return;
+    this.params.dpi = newDpi;
+    this.dpiAccum = { x: 0, y: 0 };
+    const inputEl = document.getElementById("arenaDpiInput");
+    if (inputEl) inputEl.value = newDpi;
+    this._syncSimDpiActive();
+    this._updateHud();
+
+    const ratio = this.params.dpi / this.params.hardware_dpi;
+    const pxPerStep = (this.params.sensitivity * this.params.m_yaw) / DEG_PER_PIXEL_1080P;
+    this._showSensToast(
+      `模拟 ${newDpi} DPI · ${ratio.toFixed(2)}× 速度 · ${pxPerStep.toFixed(2)} px/步`,
+      2.2
+    );
+
+    if (syncToStudio && window.CS2Studio && window.CS2Studio.applySettings) {
+      window.CS2Studio.applySettings({
+        dpi: this.params.dpi,
+        sensitivity: this.params.sensitivity,
+        zoom_ratio: this.params.zoom_ratio,
+        m_yaw: this.params.m_yaw,
+      });
+    }
+  }
+
+  _cycleSimDpi() {
+    const idx = SIM_DPI_PRESETS.indexOf(this.params.dpi);
+    const next = SIM_DPI_PRESETS[(idx + 1) % SIM_DPI_PRESETS.length];
+    this._setSimDpi(next, true);
+  }
+
   _updateHud() {
     const w = WEAPONS[this.weaponId];
+    const ratio = this.params.dpi / this.params.hardware_dpi;
     const edpi = this.params.dpi * this.params.sensitivity;
     const cm360 = 914.4 / (this.params.dpi * this.params.sensitivity * this.params.m_yaw);
     const hsRate =
       this.flickStats.totalHits > 0
         ? Math.round((this.flickStats.headshots / this.flickStats.totalHits) * 100)
         : 0;
+    const pxPerStep = (this.params.sensitivity * this.params.m_yaw) / DEG_PER_PIXEL_1080P;
 
     const set = (id, text) => {
       const el = document.getElementById(id);
@@ -1348,11 +1467,47 @@ class Arena3DController {
     };
     set("hudWeapon", this.reloading ? `${w.name} 换弹中` : w.name);
     set("hudAmmo", `${this.ammo} / ${w.magSize}`);
+    set(
+      "hudDpiTag",
+      Math.abs(ratio - 1) < 0.005
+        ? `DPI ${this.params.dpi} (1:1)`
+        : `模拟DPI ${this.params.dpi} (${ratio.toFixed(2)}×)`
+    );
     set("hudSens", this.params.sensitivity.toFixed(4));
     set("hudEdpi", edpi.toFixed(0));
     set("hudCm", cm360.toFixed(2));
     set("hudHsRate", `${hsRate}%`);
     set("hudKills", String(this.flickStats.kills));
+
+    // 更新右侧体感与颗粒度状态条
+    const feelEl = document.getElementById("arenaDpiFeelInfo");
+    if (feelEl) {
+      const grainText =
+        pxPerStep <= 0.55
+          ? "极度丝滑"
+          : pxPerStep <= 1.0
+          ? "正常无跳格"
+          : "有像素阶梯颗粒感";
+      const extraNote =
+        ratio > 1.005
+          ? `<br/><span style="color:var(--text-dim)">倍速已生效；物理采样上限由硬件 ${this.params.hardware_dpi} DPI 决定</span>`
+          : ratio < 0.995
+          ? `<br/><span style="color:#67e8f9">已启用低 DPI 亚计数累加量化，真实还原颗粒感</span>`
+          : "";
+      feelEl.className = `notice dpi-feel-box ${pxPerStep > 1.0 ? "amber" : Math.abs(ratio - 1) > 0.005 ? "emerald" : ""}`;
+      feelEl.innerHTML = `<strong class="mono">${ratio.toFixed(2)}×</strong> 硬件速度 · <span class="mono">${pxPerStep.toFixed(2)} px/步</span>（${grainText}）${extraNote}`;
+    }
+
+    // 控制免改鼠标驱动等效命令按钮显隐
+    const eqBtn = document.getElementById("arenaCopyHwEqCmdBtn");
+    if (eqBtn) {
+      const isDiff = Math.abs(ratio - 1) > 0.005;
+      eqBtn.classList.toggle("hidden", !isDiff);
+      if (isDiff) {
+        const eqSens = Number((this.params.sensitivity * ratio).toFixed(4));
+        eqBtn.textContent = `复制免改驱动等效命令 (${this.params.hardware_dpi} DPI × ${eqSens.toFixed(4)})`;
+      }
+    }
   }
 
   _loop(ts) {
@@ -1511,7 +1666,13 @@ class Arena3DController {
 
   syncParams(next) {
     if (!next) return;
-    if (next.dpi) this.params.dpi = Number(next.dpi);
+    if (next.dpi) {
+      const d = Number(next.dpi);
+      this.params.dpi = d;
+      if (!this._hasSavedHwDpi) {
+        this.params.hardware_dpi = d;
+      }
+    }
     if (next.sensitivity) this.params.sensitivity = Number(next.sensitivity);
     if (next.zoom_ratio) this.params.zoom_ratio = Number(next.zoom_ratio);
     if (next.m_yaw) this.params.m_yaw = Number(next.m_yaw);
@@ -1520,10 +1681,12 @@ class Arena3DController {
       const el = document.getElementById(id);
       if (el && document.activeElement !== el) el.value = v;
     };
+    setVal("arenaHwDpiInput", this.params.hardware_dpi);
     setVal("arenaDpiInput", this.params.dpi);
     setVal("arenaSensInput", this.params.sensitivity);
     setVal("arenaZoomInput", this.params.zoom_ratio);
     setVal("arenaMyawInput", this.params.m_yaw);
+    this._syncSimDpiActive();
     this._updateHud();
   }
 }

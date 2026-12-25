@@ -200,6 +200,63 @@ export function computeMouseDeltaDeg(
   return { dYawDeg, dPitchDeg, scale };
 }
 
+// 1080p 16:9 实际水平 FOV 106.2602047° 中心每像素对应视角
+const HFOV_16_9_DEG = (2 * Math.atan(Math.tan((CS2_HIP_FOV_43 * Math.PI) / 360) * (16 / 9) / (4 / 3)) * 180) / Math.PI;
+export const DEG_PER_PIXEL_1080P =
+  (2 * Math.atan(Math.tan((HFOV_16_9_DEG * Math.PI) / 360) / 960) * 180) / Math.PI;
+
+/**
+ * 模拟 DPI 速度缩放与低 DPI 亚计数离散阶梯颗粒感
+ * - 速度按 dpiRatio = simDpi / hardwareDpi 实时缩放
+ * - 使用残差累加器将位移量化为整数虚拟 count，还原低 DPI 阶梯颗粒感且长程位移无损
+ */
+export function computeSimulatedMouseDeltaDeg({
+  movementX = 0,
+  movementY = 0,
+  hardwareDpi = 800,
+  simDpi = 800,
+  sensitivity = 1.0,
+  mYaw = 0.022,
+  scopeFov43 = 90.0,
+  zoomRatio = 1.0,
+  accum = { x: 0, y: 0 },
+} = {}) {
+  const hw = Number(hardwareDpi) > 0 ? Number(hardwareDpi) : 800;
+  const sim = Number(simDpi) > 0 ? Number(simDpi) : hw;
+  const sens = Number(sensitivity) > 0 ? Number(sensitivity) : 1.0;
+  const yawCoef = Number(mYaw) > 0 ? Number(mYaw) : 0.022;
+  const dpiRatio = sim / hw;
+
+  accum.x = (Number(accum.x) || 0) + Number(movementX || 0) * dpiRatio;
+  accum.y = (Number(accum.y) || 0) + Number(movementY || 0) * dpiRatio;
+  const virtualCountsX = Math.trunc(accum.x);
+  const virtualCountsY = Math.trunc(accum.y);
+  accum.x -= virtualCountsX;
+  accum.y -= virtualCountsY;
+
+  const { dYawDeg, dPitchDeg, scale } = computeMouseDeltaDeg(
+    virtualCountsX,
+    virtualCountsY,
+    sens,
+    yawCoef,
+    scopeFov43,
+    zoomRatio
+  );
+  const stepDeg = sens * yawCoef * scale;
+  const pixelsPerStep1080 = stepDeg / DEG_PER_PIXEL_1080P;
+
+  return {
+    dYawDeg,
+    dPitchDeg,
+    scale,
+    dpiRatio,
+    virtualCountsX,
+    virtualCountsY,
+    stepDeg,
+    pixelsPerStep1080,
+  };
+}
+
 /**
  * 获取某把武器第 shotIndex 发（0-indexed）的累计弹道偏移与理想压枪引导反向角度
  */

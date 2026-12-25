@@ -5,6 +5,7 @@ import {
   WEAPONS,
   analyzeSprayBurst,
   computeMouseDeltaDeg,
+  computeSimulatedMouseDeltaDeg,
   diagnoseSensitivity,
   getRecoilOffsetAtShot,
   summarizeCalibrationRounds,
@@ -138,4 +139,70 @@ test("summarizeCalibrationRounds selects best round and converges", () => {
   assert.equal(sum.bestRound.roundIndex, 3);
   assert.ok(Math.abs(sum.finalSens - 1.26) < 0.02);
   assert.ok(sum.improvementScore > 0);
+});
+
+test("computeSimulatedMouseDeltaDeg scales speed and simulates low-DPI quantization", () => {
+  // hardware 800 vs sim 1600 -> 恰好 2 倍角度
+  const r800 = computeSimulatedMouseDeltaDeg({
+    movementX: 10,
+    movementY: 0,
+    hardwareDpi: 800,
+    simDpi: 800,
+    sensitivity: 1.0,
+    mYaw: 0.022,
+    accum: { x: 0, y: 0 },
+  });
+  const r1600 = computeSimulatedMouseDeltaDeg({
+    movementX: 10,
+    movementY: 0,
+    hardwareDpi: 800,
+    simDpi: 1600,
+    sensitivity: 1.0,
+    mYaw: 0.022,
+    accum: { x: 0, y: 0 },
+  });
+  assert.equal(r1600.dpiRatio, 2);
+  assert.ok(Math.abs(r1600.dYawDeg - r800.dYawDeg * 2) < 1e-9);
+
+  // 低 DPI 阶梯颗粒感：hardware 800, sim 400 -> 第 1 次微移无跳动，第 2 次输出完整 1 步
+  const lowAccum = { x: 0, y: 0 };
+  const step1 = computeSimulatedMouseDeltaDeg({
+    movementX: 1,
+    movementY: 0,
+    hardwareDpi: 800,
+    simDpi: 400,
+    sensitivity: 1.0,
+    mYaw: 0.022,
+    accum: lowAccum,
+  });
+  assert.equal(step1.dYawDeg, 0);
+  assert.ok(Math.abs(lowAccum.x - 0.5) < 1e-9);
+
+  const step2 = computeSimulatedMouseDeltaDeg({
+    movementX: 1,
+    movementY: 0,
+    hardwareDpi: 800,
+    simDpi: 400,
+    sensitivity: 1.0,
+    mYaw: 0.022,
+    accum: lowAccum,
+  });
+  assert.ok(Math.abs(step2.dYawDeg - 0.022) < 1e-9);
+  assert.equal(lowAccum.x, 0);
+
+  // 1000 次微移累计总量必须无损等于 0.5 倍
+  const accLong = { x: 0, y: 0 };
+  let totalYaw = 0;
+  for (let i = 0; i < 1000; i++) {
+    totalYaw += computeSimulatedMouseDeltaDeg({
+      movementX: 1,
+      movementY: 0,
+      hardwareDpi: 800,
+      simDpi: 400,
+      sensitivity: 1.0,
+      mYaw: 0.022,
+      accum: accLong,
+    }).dYawDeg;
+  }
+  assert.ok(Math.abs(totalYaw - 500 * 0.022) < 1e-9);
 });
