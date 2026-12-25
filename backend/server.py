@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -54,6 +55,15 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="SensCore API", version="1.0.0", lifespan=lifespan)
+
+LAST_REQUEST_TS = time.time()
+
+
+@app.middleware("http")
+async def _track_last_request(request, call_next):
+    global LAST_REQUEST_TS
+    LAST_REQUEST_TS = time.time()
+    return await call_next(request)
 
 
 # ---- 请求模型 ----

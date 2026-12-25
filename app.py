@@ -21,6 +21,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+import backend.server as server_module  # noqa: E402
 from backend.raw_input import raw_input_monitor  # noqa: E402
 from backend.server import app  # noqa: E402
 
@@ -57,15 +58,27 @@ def _pick_port(preferred: int = 18765) -> int:
 
 
 def _wait_for_health(url: str, timeout: float = 10.0) -> bool:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
-            with urllib.request.urlopen(url, timeout=1.0) as resp:
+            with opener.open(url, timeout=1.0) as resp:
                 if resp.status == 200:
                     return True
         except Exception:
             time.sleep(0.15)
     return False
+
+
+def _is_edge_lock_active(profile_dir: Path) -> bool:
+    lock_file = profile_dir / "Lockfile"
+    if not lock_file.exists():
+        return False
+    try:
+        with open(lock_file, "r+b"):
+            return False
+    except OSError:
+        return True
 
 
 def main() -> int:
@@ -131,10 +144,25 @@ def main() -> int:
                 "--window-size=1360,900",
                 "--no-first-run",
                 "--no-default-browser-check",
+                "--no-proxy-server",
+                "--disable-background-mode",
+                "--disable-extensions",
+                "--new-window",
                 "--disable-features=TranslateUI",
             ]
+            launched_at = time.time()
             proc = subprocess.Popen(cmd)
             proc.wait()
+
+            # 若 Edge 主进程交接导致 proc 在 5 秒内提前退出，则依赖锁文件与前端心跳保活
+            if time.time() - launched_at < 5.0:
+                time.sleep(2.0)
+                while server_thread.is_alive():
+                    idle = time.time() - server_module.LAST_REQUEST_TS
+                    if _is_edge_lock_active(profile_dir) or idle < 10.0:
+                        time.sleep(1.0)
+                    else:
+                        break
         else:
             webbrowser.open(url)
             print(f"未检测到 Edge 浏览器，已在默认浏览器中打开: {url}")
