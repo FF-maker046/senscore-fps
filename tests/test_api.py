@@ -1,0 +1,211 @@
+"""FastAPI 全部核心端点集成测试（隔离临时数据文件、零外部依赖）。"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+# 必须在导入 backend.server 之前设置隔离环境变量
+_TMP_DIR = tempfile.TemporaryDirectory()
+os.environ["SENSCORE_DISABLE_RAW_INPUT"] = "1"
+os.environ["SENSCORE_DATA_PATH"] = str(Path(_TMP_DIR.name) / "state.json")
+
+import uvicorn  # noqa: E402
+from backend.server import app  # noqa: E402
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class TestAPI(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.port = _free_port()
+        cls.base = f"http://127.0.0.1:{cls.port}"
+        cls.server = uvicorn.Server(
+            uvicorn.Config(app, host="127.0.0.1", port=cls.port, log_level="error", access_log=False)
+        )
+        cls.thread = threading.Thread(target=cls.server.run, daemon=True)
+        cls.thread.start()
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            try:
+                with urllib.request.urlopen(f"{cls.base}/api/health", timeout=1.0) as r:
+                    if r.status == 200:
+                        return
+            except Exception:
+                time.sleep(0.1)
+        raise RuntimeError("测试服务器未能按时启动")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.should_exit = True
+        cls.thread.join(timeout=3.0)
+        _TMP_DIR.cleanup()
+
+    def _req(self, method: str, path: str, body=None):
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(
+            f"{self.base}{path}",
+            data=data,
+            method=method,
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=4.0) as resp:
+            ctype = resp.headers.get("Content-Type", "")
+            raw = resp.read().decode("utf-8")
+            return resp.status, (json.loads(raw) if "application/json" in ctype else raw)
+
+    def test_health_and_frontend_index(self) -> None:
+        code, data = self._req("GET", "/api/health")
+        self.assertEqual(code, 200)
+        self.assertTrue(data["ok"])
+
+        code, html = self._req("GET", "/")
+        self.assertEqual(code, 200)
+        self.assertIn("SensCore", html)
+
+    def test_cs2_analyze_and_cfg_detect(self) -> None:
+        code, data = self._req(
+            "POST",
+            "/api/cs2/analyze",
+            {"dpi": 800, "sensitivity": 1.0, "zoom_mode": "mdh_0"},
+        )
+        self.assertEqual(code, 200)
+        self.assertAlmostEqual(data["zoom_ratio"], 0.818933, places=6)
+        self.assertEqual(len(data["scopes"]), 7)
+
+        code, cfg = self._req("GET", "/api/cs2/detect-cfg")
+        self.assertEqual(code, 200)
+        self.assertIn("found", cfg)
+
+    def test_cs2_export_cfg_isolated(self) -> None:
+        fake_cfg = Path(_TMP_DIR.name) / "cfg"
+        fake_cfg.mkdir(exist_ok=True)
+        autoexec = fake_cfg / "autoexec.cfg"
+        autoexec.write_text("// keep intact\n", encoding="utf-8")
+
+        code, out = self._req(
+            "POST",
+            "/api/cs2/export-cfg",
+            {"cfg_dir": str(fake_cfg), "sensitivity": 1.25, "zoom_ratio": 0.818933, "m_yaw": 0.022},
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue((fake_cfg / "senscore_cs2.cfg").is_file())
+        self.assertEqual(autoexec.read_text(encoding="utf-8"), "// keep intact\n")
+        self.assertEqual(out["console_load_cmd"], "exec senscore_cs2")
+
+    def test_convert_and_matrix(self) -> None:
+        code, conv = self._req(
+            "POST",
+            "/api/convert",
+            {
+                "source_game_id": "cs2",
+                "target_game_id": "valorant",
+                "source_sens": 1.0,
+                "source_dpi": 800,
+                "target_dpi": 800,
+                "match_method": "360",
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertAlmostEqual(conv["target_sensitivity"], 0.3143, places=3)
+
+        code, mat = self._req("POST", "/api/convert/matrix", {"cm_360": 51.95, "dpi": 800})
+        self.assertEqual(code, 200)
+        self.assertGreaterEqual(len(mat["rows"]), 7)
+
+    def test_psa_full_flow(self) -> None:
+        code, init_data = self._req("POST", "/api/psa/init", {"mode": "pad", "dpi": 800, "pad_width_cm": 45})
+        self.assertEqual(code, 200)
+        base = init_data["base_sens"]
+        hist = []
+        for idx in range(7):
+            code, step_data = self._req(
+                "POST",
+                "/api/psa/step",
+                {
+                    "base_sens": base,
+                    "round_index": idx,
+                    "choice": "low" if idx < 3 else "high",
+                    "dpi": 800,
+                    "m_yaw": 0.022,
+                    "history": hist,
+                },
+            )
+            self.assertEqual(code, 200)
+            if idx < 6:
+                self.assertFalse(step_data["is_finished"])
+                base = step_data["base_sens"]
+                hist.append({"round": idx + 1})
+            else:
+                self.assertTrue(step_data["is_finished"])
+                self.assertGreater(step_data["final_sens"], 0)
+
+        code, h = self._req("GET", "/api/psa/history")
+        self.assertEqual(code, 200)
+        self.assertGreaterEqual(len(h["sessions"]), 1)
+
+    def test_custom_game_calibration_and_profiles(self) -> None:
+        code, cal = self._req(
+            "POST",
+            "/api/calibrate/unknown",
+            {"mode": "manual", "current_sens": 1.0, "dpi": 800, "turn_degrees": 360, "measured_cm": 40.0, "target_cm_360": 50.0},
+        )
+        self.assertEqual(code, 200)
+        self.assertAlmostEqual(cal["recommended_sens"], 0.8, places=4)
+
+        code, dpi_res = self._req(
+            "POST",
+            "/api/calibrate/true-dpi",
+            {"nominal_dpi": 800, "distance_cm": 10.0, "net_dx": 3150, "net_dy": 0},
+        )
+        self.assertEqual(code, 200)
+        self.assertAlmostEqual(dpi_res["true_dpi"], 800.1, places=1)
+
+        code, created = self._req(
+            "POST",
+            "/api/games/custom",
+            {"name": "测试新游", "yaw": cal["inferred_yaw"], "processes": ["TestGame.exe"]},
+        )
+        self.assertEqual(code, 200)
+        gid = created["game"]["id"]
+        code, _ = self._req("DELETE", f"/api/games/custom/{gid}")
+        self.assertEqual(code, 200)
+
+        code, prof = self._req(
+            "POST",
+            "/api/profiles",
+            {"name": "测试档位", "dpi": 800, "sensitivity": 1.1, "cm_360": 47.23},
+        )
+        self.assertEqual(code, 200)
+        pid = prof["profile"]["id"]
+        code, _ = self._req("PUT", f"/api/profiles/{pid}/activate")
+        self.assertEqual(code, 200)
+        code, _ = self._req("DELETE", f"/api/profiles/{pid}")
+        self.assertEqual(code, 200)
+
+        code, sys_st = self._req("GET", "/api/system/status?dpi=800")
+        self.assertEqual(code, 200)
+        self.assertIn("games", sys_st)
+        self.assertIn("raw_input", sys_st)
+
+
+if __name__ == "__main__":
+    unittest.main()

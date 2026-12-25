@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SensCore — CS2 专精 FPS 灵敏度中枢</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 左侧固定导航栏 -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-badge">SC</div>
+        <div class="brand-text">
+          <div class="brand-name">SensCore</div>
+          <div class="brand-sub">CS2 EDITION · FPS HUB</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" id="navList">
+        <button class="nav-item active" data-view="view-cs2">
+          <span class="nav-dot dot-amber"></span>
+          <span>CS2 精调工作台</span>
+        </button>
+        <button class="nav-item" data-view="view-psa">
+          <span class="nav-dot dot-cyan"></span>
+          <span>PSA 7 轮找手感</span>
+        </button>
+        <button class="nav-item" data-view="view-converter">
+          <span class="nav-dot dot-indigo"></span>
+          <span>跨游戏无损换算</span>
+        </button>
+        <button class="nav-item" data-view="view-calibrator">
+          <span class="nav-dot dot-emerald"></span>
+          <span>任意游戏标定 / DPI</span>
+        </button>
+        <button class="nav-item" data-view="view-profiles">
+          <span class="nav-dot dot-rose"></span>
+          <span>手感库 & 全游戏总表</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="status-card" id="gameDetectCard">
+          <div class="status-header">
+            <span class="status-dot" id="gameDetectDot"></span>
+            <span class="status-title">进程自动识别</span>
+          </div>
+          <div class="status-body" id="gameDetectText">未检测到运行中的 FPS 游戏</div>
+          <button class="btn btn-xs btn-ghost hidden" id="gameDetectSwitchBtn">切为换算目标</button>
+        </div>
+
+        <div class="status-card">
+          <div class="status-header">
+            <span class="status-dot" id="rawInputDot"></span>
+            <span class="status-title">Raw Input 监听</span>
+          </div>
+          <div class="status-body" id="rawInputSideText">待命中 · 热键 F8</div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- 右侧主工作区 -->
+    <main class="main-area">
+      <!-- 1. CS2 精调工作台（默认） -->
+      <section class="view active" id="view-cs2"></section>
+
+      <!-- 2. PSA 7 轮科学找手感 -->
+      <section class="view" id="view-psa"></section>
+
+      <!-- 3. 跨游戏无损换算 -->
+      <section class="view" id="view-converter"></section>
+
+      <!-- 4. 任意游戏标定 & 真 DPI -->
+      <section class="view" id="view-calibrator"></section>
+
+      <!-- 5. 我的手感库 & 全游戏总表 -->
+      <section class="view" id="view-profiles"></section>
+    </main>
+  </div>
+
+  <!-- Toast 通知容器 -->
+  <div class="toast-container" id="toastContainer"></div>
+
+  <!-- 确认弹窗 -->
+  <div class="modal-backdrop hidden" id="confirmModal">
+    <div class="modal-card">
+      <div class="modal-title" id="confirmTitle">确认操作</div>
+      <div class="modal-body" id="confirmBody"></div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="confirmCancelBtn">取消</button>
+        <button class="btn btn-amber" id="confirmOkBtn">确认执行</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/js/api.js"></script>
+  <script src="/static/js/cs2_studio.js"></script>
+  <script src="/static/js/psa_wizard.js"></script>
+  <script src="/static/js/converter.js"></script>
+  <script src="/static/js/calibrator.js"></script>
+  <script src="/static/js/profiles.js"></script>
+  <script src="/static/js/app.js"></script>
+</body>
+</html>
