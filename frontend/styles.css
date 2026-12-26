@@ -383,6 +383,11 @@ html, body {
   box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.15);
 }
 
+.input[aria-invalid="true"] {
+  border-color: var(--rose);
+  box-shadow: 0 0 0 3px var(--rose-soft);
+}
+
 .textarea {
   font-family: "Cascadia Code", "Consolas", monospace;
   font-size: 12.5px;
@@ -612,8 +617,7 @@ table.data-table {
   font-family: "Cascadia Code", "Consolas", monospace;
   font-size: 12.8px;
   color: #fde68a;
-  overflow-x: auto;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 /* ===== PSA 双大卡片 ===== */
@@ -668,6 +672,33 @@ table.data-table {
   color: var(--cyan);
 }
 
+.profile-item {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+}
+
+.profile-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: #fff;
+  overflow-wrap: anywhere;
+}
+
+.profile-metrics {
+  display: grid;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.profile-item .btn-rose {
+  margin-left: auto;
+}
+
 /* ===== 结果展示大数字 ===== */
 .convert-result-box {
   background: linear-gradient(135deg, rgba(245, 158, 11, 0.14), rgba(34, 211, 238, 0.08));
@@ -686,6 +717,47 @@ table.data-table {
   font-weight: 800;
   color: #fff;
   line-height: 1;
+  overflow-wrap: anywhere;
+}
+
+#convResultBox {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0;
+}
+
+.convert-option:first-child {
+  padding-right: 24px;
+}
+
+.convert-option + .convert-option {
+  border-left: 1px solid var(--border-strong);
+  padding-left: 24px;
+}
+
+.convert-option + .convert-option .convert-target-num {
+  color: #67e8f9;
+}
+
+.convert-meta {
+  margin-top: 10px;
+  color: #cbd5e1;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+#view-converter .convert-fields {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+@media (max-width: 900px) {
+  #convResultBox { grid-template-columns: 1fr; gap: 18px; }
+  .convert-option:first-child { padding-right: 0; }
+  .convert-option + .convert-option {
+    border-left: none;
+    padding: 18px 0 0;
+    border-top: 1px solid var(--border-strong);
+  }
 }
 
 /* ===== Toast & Modal ===== */
@@ -772,8 +844,42 @@ table.data-table {
 .arena-main-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 300px;
+  grid-template-rows: auto 1fr;
   gap: 14px;
   align-items: start;
+}
+
+.arena-side {
+  grid-area: 1 / 2 / 3 / 3;
+}
+
+.arena-review {
+  display: flex;
+  gap: 14px;
+}
+
+.arena-review .card {
+  padding: 14px;
+}
+
+#arenaScatterCard {
+  flex: 0 0 260px;
+}
+
+#arenaScatterMeta {
+  margin-top: 6px;
+  color: var(--text-muted);
+  text-align: center;
+  font-size: 11px;
+}
+
+#arenaDiagCard {
+  flex: 1;
+}
+
+#arenaDiagBody {
+  font-size: 12.5px;
+  margin-top: 12px;
 }
 
 .arena-stage {
@@ -1014,8 +1120,8 @@ table.data-table {
   inset: 0;
   display: grid;
   place-items: center;
-  background: rgba(7, 11, 18, 0.56);
-  backdrop-filter: blur(3px);
+  background: rgba(7, 11, 18, 0.32);
+  backdrop-filter: blur(1px);
   z-index: 12;
 }
 .lock-card {
@@ -1024,6 +1130,7 @@ table.data-table {
   border: 1px solid rgba(245, 158, 11, 0.45);
   border-radius: var(--radius);
   padding: 24px 28px;
+  max-width: calc(100% - 30px);
   box-shadow: 0 18px 42px rgba(0, 0, 0, 0.55);
 }
 .lock-title {
@@ -1045,6 +1152,8 @@ table.data-table {
 
 .scatter-canvas {
   width: 100%;
+  max-width: 260px;
+  margin: auto;
   height: auto;
   display: block;
   border-radius: 8px;
@@ -1123,8 +1232,14 @@ table.data-table {
 }
 
 /* 响应式 */
-@media (max-width: 1220px) {
-  .arena-main-grid { grid-template-columns: 1fr; }
+@media (max-width: 1140px) {
+  .arena-main-grid { grid-template-columns: 1fr; grid-template-rows: auto; }
+  .arena-side { grid-area: auto; }
+  .arena-review { grid-row: 2; }
+}
+@media (max-width: 640px) {
+  .arena-review { flex-direction: column; }
+  #arenaScatterCard { flex-basis: auto; }
 }
 @media (max-width: 1100px) {
   .grid-cs2-top, .grid-2, .psa-pair { grid-template-columns: 1fr; }

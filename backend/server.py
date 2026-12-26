@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from backend.cs2_config import detect_cs2_cfg_dir, export_senscore_cfg, read_existing_cs2_settings
 from backend.game_detector import detect_running_games
@@ -27,7 +27,7 @@ from backend.math_engine import (
     psa_next_base,
 )
 from backend.raw_input import raw_input_monitor
-from backend.storage import LocalStore
+from backend.storage import LocalStore, StateError
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
@@ -54,9 +54,14 @@ async def lifespan(_: FastAPI):
             raw_input_monitor.shutdown()
 
 
-app = FastAPI(title="SensCore API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="SensCore API", version="1.1.0", lifespan=lifespan)
 
 LAST_REQUEST_TS = time.time()
+
+
+@app.exception_handler(StateError)
+async def _state_error(_request, exc: StateError):
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
 
 
 @app.middleware("http")
@@ -108,6 +113,7 @@ class ConvertMatrixRequest(BaseModel):
     cm_360: float = Field(..., gt=0)
     dpi: float = Field(..., gt=0)
     r6_multiplier_unit: float = Field(0.02, gt=0)
+    cs2_m_yaw: float = Field(CS2_DEFAULT_YAW, gt=0)
 
 
 class PSAInitRequest(BaseModel):
@@ -134,8 +140,8 @@ class UnknownCalibrateRequest(BaseModel):
     turn_degrees: float = Field(360.0, gt=0)
     net_dx: Optional[float] = None
     measured_cm: Optional[float] = None
-    target_cm_360: Optional[float] = None
-    target_dpi: Optional[float] = None
+    target_cm_360: Optional[float] = Field(None, gt=0)
+    target_dpi: Optional[float] = Field(None, gt=0)
 
 
 class TrueDpiRequest(BaseModel):
@@ -146,6 +152,7 @@ class TrueDpiRequest(BaseModel):
 
 
 class CustomGameCreateRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, allow_inf_nan=False)
     name: str = Field(..., min_length=1, max_length=60)
     short_name: Optional[str] = None
     category: Optional[str] = "自定义游戏"
@@ -153,11 +160,12 @@ class CustomGameCreateRequest(BaseModel):
     fov_type: str = "hfov_16_9"
     default_fov: float = Field(103.0, gt=1, lt=179)
     default_sens: float = Field(1.0, gt=0)
-    processes: Any = Field(default_factory=list)
+    processes: str | List[str] = Field(default_factory=list)
     note: Optional[str] = ""
 
 
 class ProfileCreateRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, allow_inf_nan=False)
     name: str = Field(..., min_length=1, max_length=60)
     game_id: str = "cs2"
     dpi: float = Field(..., gt=0)
@@ -174,6 +182,7 @@ class ProfileCreateRequest(BaseModel):
 
 
 class SettingsUpdateRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
     dpi: Optional[float] = Field(None, gt=0)
     pad_width_cm: Optional[float] = Field(None, gt=0)
     active_profile_id: Optional[str] = None
@@ -182,7 +191,7 @@ class SettingsUpdateRequest(BaseModel):
 # ---- 路由 ----
 @app.get("/api/health")
 def api_health() -> Dict[str, Any]:
-    return {"ok": True, "service": "SensCore", "version": "1.0.0"}
+    return {"ok": True, "service": "SensCore", "version": app.version}
 
 
 @app.get("/api/games")
@@ -284,6 +293,7 @@ def api_convert_matrix(req: ConvertMatrixRequest) -> Dict[str, Any]:
             source_dpi=req.dpi,
             target_dpi=req.dpi,
             match_method="360",
+            target_m_yaw=req.cs2_m_yaw if game["id"] == "cs2" else None,
             target_mult=req.r6_multiplier_unit if game.get("supports_multiplier_unit") else None,
         )
         rows.append(
@@ -418,12 +428,28 @@ def api_list_profiles() -> Dict[str, Any]:
     return {
         "profiles": store.list_profiles(),
         "settings": store.get_settings(),
+        "recovery_notice": store.recovery_notice,
     }
 
 
 @app.post("/api/profiles")
 def api_add_profile(req: ProfileCreateRequest) -> Dict[str, Any]:
-    item = store.add_profile(req.model_dump())
+    payload = req.model_dump()
+    if req.game_id == "cs2":
+        # 保存时以同一组输入重新计算，避免前端上一次分析的指标混入新档位。
+        try:
+            analysis = analyze_cs2(
+                dpi=req.dpi, sensitivity=req.sensitivity, zoom_mode=req.zoom_mode,
+                zoom_ratio=req.zoom_ratio, m_yaw=req.m_yaw, res_w=req.res_w,
+                res_h=req.res_h, aspect_mode=req.aspect_mode,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        payload.update(
+            cm_360=analysis["basic"]["cm_360"], edpi=analysis["basic"]["edpi"],
+            zoom_ratio=analysis["zoom_ratio"],
+        )
+    item = store.add_profile(payload)
     return {"ok": True, "profile": item}
 
 

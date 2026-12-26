@@ -1,9 +1,12 @@
 /* CS2 武器弹道、视角物理换算与智能调敏诊断模块（纯 ES Module，兼容浏览器与 Node 单测） */
 
 export const CS2_HIP_FOV_43 = 90.0;
-export const CS2_VFOV_HIP = 73.73979529168804; // 对应 4:3 基准 90° HFOV
-export const CS2_VFOV_AWP_1X = 30.5389098863574; // 对应 4:3 基准 40° HFOV
-export const CS2_VFOV_AWP_2X = 7.51058250406564; // 对应 4:3 基准 10° HFOV
+const verticalFov = (horizontal43) =>
+  (360 / Math.PI) * Math.atan(Math.tan(horizontal43 * Math.PI / 360) * 3 / 4);
+export const CS2_VFOV_HIP = verticalFov(CS2_HIP_FOV_43);
+export const CS2_VFOV_AWP_1X = verticalFov(40);
+export const CS2_VFOV_AWP_2X = verticalFov(10);
+const DEFAULT_PITCH = 0.022;
 
 /**
  * 每把武器的 pattern[i] = [yawDeg, pitchDeg] 表示第 i+1 发相对当前准星的累计弹道偏移（度）
@@ -196,14 +199,15 @@ export function computeMouseDeltaDeg(
   const isScoped = fov43 < CS2_HIP_FOV_43 - 0.1;
   const scale = isScoped ? (fov43 / CS2_HIP_FOV_43) * zRatio : 1.0;
   const dYawDeg = Number(movementX || 0) * sens * yawCoef * scale;
-  const dPitchDeg = Number(movementY || 0) * sens * yawCoef * scale;
+  // m_yaw 只调节水平转向。工作台未提供 m_pitch，垂直轴使用默认系数。
+  const dPitchDeg = Number(movementY || 0) * sens * DEFAULT_PITCH * scale;
   return { dYawDeg, dPitchDeg, scale };
 }
 
 // 1080p 16:9 实际水平 FOV 106.2602047° 中心每像素对应视角
 const HFOV_16_9_DEG = (2 * Math.atan(Math.tan((CS2_HIP_FOV_43 * Math.PI) / 360) * (16 / 9) / (4 / 3)) * 180) / Math.PI;
 export const DEG_PER_PIXEL_1080P =
-  (2 * Math.atan(Math.tan((HFOV_16_9_DEG * Math.PI) / 360) / 960) * 180) / Math.PI;
+  (Math.atan(Math.tan((HFOV_16_9_DEG * Math.PI) / 360) / 960) * 180) / Math.PI;
 
 /**
  * 模拟 DPI 速度缩放与低 DPI 亚计数离散阶梯颗粒感
@@ -391,7 +395,7 @@ function _clamp(val, min, max) {
  * 基于最小二乘回归反推压枪灵敏度增益
  * 样本格式：{ shotIdx, reqPitchDeg, reqYawDeg, userPitchDeg, userYawDeg, errYawDeg, errPitchDeg }
  * - reqPitchDeg = -recoilPitchDeg（负值表示需要向下压）
- * - reqYawDeg = +recoilYawDeg（注意鼠标向右移 camYaw 减小，因此抵消右偏子弹 +yaw 时 camYaw 需要减小，调用方统一传入同符号 reqYawDeg）
+ * - reqYawDeg = +recoilYawDeg（射线使用 camYaw - recoilYaw，向左移动可增大 camYaw）
  */
 export function analyzeSprayBurst({
   samples = [],
@@ -411,6 +415,8 @@ export function analyzeSprayBurst({
       ready: false,
       direction: "pending",
       weaponId,
+      dpi: dpiVal,
+      mYaw: yawCoef,
       sampleCount: samples.length,
       currentSens: sens,
       recommendedSens: sens,
@@ -463,6 +469,8 @@ export function analyzeSprayBurst({
       ready: true,
       direction: "no_control",
       weaponId,
+      dpi: dpiVal,
+      mYaw: yawCoef,
       sampleCount: samples.length,
       currentSens: sens,
       recommendedSens: sens,
@@ -535,6 +543,8 @@ export function analyzeSprayBurst({
     ready: true,
     direction,
     weaponId,
+    dpi: dpiVal,
+    mYaw: yawCoef,
     sampleCount: samples.length,
     currentSens: sens,
     recommendedSens,
@@ -580,11 +590,9 @@ export function summarizeCalibrationRounds(rounds = []) {
       15.0
     ).toFixed(4)
   );
-  const dpiGuess = bestRound.recommendedEdpi && bestRound.recommendedSens > 0
-    ? bestRound.recommendedEdpi / bestRound.recommendedSens
-    : 800;
-  const finalEdpi = Number((finalSens * dpiGuess).toFixed(1));
-  const finalCm360 = Number((914.4 / (dpiGuess * finalSens * 0.022)).toFixed(2));
+  const { dpi, mYaw } = bestRound;
+  const finalEdpi = Number((finalSens * dpi).toFixed(1));
+  const finalCm360 = Number((914.4 / (dpi * finalSens * mYaw)).toFixed(2));
   const improvementScore = Number(bestRound.sprayScore || 0) - Number(first.sprayScore || 0);
 
   let verdict = `推荐黄金灵敏度 ${finalSens.toFixed(4)}（eDPI ${Math.round(finalEdpi)} / ${finalCm360} cm/360°）`;

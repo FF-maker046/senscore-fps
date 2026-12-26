@@ -98,12 +98,19 @@ window.SensApp = (function () {
         SensAPI.get("/api/profiles"),
       ]);
       const settings = profResp.settings || {};
-      window.CS2Studio.init(gamesResp, settings);
-      window.PSAWizard.init(settings);
+      const active = profResp.profiles.find((p) => p.id === settings.active_profile_id && p.game_id === "cs2");
+      window.CS2Studio.init(gamesResp, settings, active);
+      window.PSAWizard.init(window.CS2Studio.getState());
       window.ConverterView.init(gamesResp.all || []);
       window.CalibratorView.init();
+      if (profResp.recovery_notice) SensAPI.toast(profResp.recovery_notice, "err");
     } catch (err) {
-      SensAPI.toast(`初始化失败：${err.message}`, "err");
+      const warning = document.createElement("div");
+      warning.className = "notice rose mb-12";
+      warning.setAttribute("role", "alert");
+      warning.textContent = `初始化失败，请检查后刷新页面。${err.message}`;
+      document.querySelector(".main-area").prepend(warning);
+      return;
     }
 
     pollSystemStatus();

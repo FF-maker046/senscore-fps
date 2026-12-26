@@ -73,6 +73,58 @@ class TestMathEngine(unittest.TestCase):
         )
         self.assertAlmostEqual(back["target_metrics"]["sensitivity"], 1.0, places=5)
 
+    def test_stretch_preview_independent_of_current_yaw(self) -> None:
+        # 已经使用视觉匹配系数时，预览不能二次乘以 4/3 拉伸倍率。
+        expected_cm = 914.4 / (1600 * 1.25 * 0.0165)
+        for yaw in (0.022, 0.0165, 0.018):
+            with self.subTest(yaw=yaw):
+                res = analyze_cs2(
+                    dpi=1600, sensitivity=1.25, m_yaw=yaw,
+                    res_w=1280, res_h=960, aspect_mode="4:3_stretched",
+                )
+                self.assertEqual(res["stretch"]["visual_match_m_yaw"], 0.0165)
+                self.assertEqual(res["stretch"]["visual_match_cm_360"], round(expected_cm, 2))
+                self.assertEqual(res["basic"]["cm_360"], round(914.4 / (1600 * 1.25 * yaw), 4))
+
+    def test_roundtrip_preserves_unrounded_degrees_per_count(self) -> None:
+        # 每计数角度超过六位小数，若中途使用展示值，反向换算会有明显偏差。
+        sens = 0.1234567
+        fwd = convert_sensitivity(
+            BUILTIN_GAMES["cs2"], BUILTIN_GAMES["valorant"], sens, 800, 1600,
+            source_m_yaw=0.0165,
+        )
+        back = convert_sensitivity(
+            BUILTIN_GAMES["valorant"], BUILTIN_GAMES["cs2"],
+            fwd["target_metrics"]["sensitivity"], 1600, 800, target_m_yaw=0.0165,
+        )
+        self.assertAlmostEqual(back["target_metrics"]["sensitivity"], sens, places=12)
+        self.assertEqual(fwd["target_metrics"]["cm_360"], fwd["source_metrics"]["cm_360"])
+
+    def test_step_error_uses_ideal_target_distance_after_fov_matching(self) -> None:
+        # 相同的基准 FOV，16:9 转至 4:3 时 0% MDH 倍率为 3/4。
+        # 理想 0.753 取整到 0.75，转身距离相对理想目标增加 0.4%。
+        res = convert_sensitivity(
+            BUILTIN_GAMES["cs2"], BUILTIN_GAMES["cs2"], 1.004, 800, 800,
+            match_method="mdh_0", source_ar=16 / 9, target_ar=4 / 3,
+        )
+        self.assertAlmostEqual(res["target_metrics"]["sensitivity"], 0.753)
+        step = res["step_match"]
+        self.assertEqual(step["step"], 0.01)
+        self.assertEqual(step["sensitivity"], 0.75)
+        self.assertEqual(step["cm_360"], round(914.4 / (800 * 0.75 * 0.022), 4))
+        self.assertEqual(step["distance_error_pct"], 0.4)
+
+    def test_step_below_minimum_keeps_positive_value_and_signed_error(self) -> None:
+        res = convert_sensitivity(
+            BUILTIN_GAMES["cs2"], BUILTIN_GAMES["valorant"], 0.001, 400, 3200,
+        )
+        ideal = 0.001 * 0.022 / 0.07 / 8
+        self.assertAlmostEqual(res["target_sensitivity"], ideal, places=12)
+        self.assertAlmostEqual(float(res["target_sensitivity_display"]), ideal, places=9)
+        step = res["step_match"]
+        self.assertEqual(step["sensitivity"], 0.001)
+        self.assertEqual(step["distance_error_pct"], round((ideal / 0.001 - 1) * 100, 4))
+
     def test_cross_dpi_and_r6_multiplier(self) -> None:
         r6_02 = convert_sensitivity(
             source_game=BUILTIN_GAMES["cs2"],

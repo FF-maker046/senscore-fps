@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -38,6 +39,7 @@ class TestAPI(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.port = _free_port()
         cls.base = f"http://127.0.0.1:{cls.port}"
+        cls.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         cls.server = uvicorn.Server(
             uvicorn.Config(app, host="127.0.0.1", port=cls.port, log_level="error", access_log=False)
         )
@@ -46,7 +48,7 @@ class TestAPI(unittest.TestCase):
         deadline = time.time() + 8.0
         while time.time() < deadline:
             try:
-                with urllib.request.urlopen(f"{cls.base}/api/health", timeout=1.0) as r:
+                with cls.opener.open(f"{cls.base}/api/health", timeout=1.0) as r:
                     if r.status == 200:
                         return
             except Exception:
@@ -67,10 +69,17 @@ class TestAPI(unittest.TestCase):
             method=method,
             headers={"Content-Type": "application/json"},
         )
-        with urllib.request.urlopen(req, timeout=4.0) as resp:
+        with self.opener.open(req, timeout=4.0) as resp:
             ctype = resp.headers.get("Content-Type", "")
             raw = resp.read().decode("utf-8")
             return resp.status, (json.loads(raw) if "application/json" in ctype else raw)
+
+    @unittest.skipUnless(os.environ.get("SENSCORE_UI_TEST") == "1", "可选的 Edge 交互测试")
+    def test_ui(self) -> None:
+        subprocess.run(
+            ["node", str(ROOT / "tests" / "ui_smoke.cjs"), self.base],
+            check=True, timeout=100, cwd=ROOT,
+        )
 
     def test_health_and_frontend_index(self) -> None:
         code, data = self._req("GET", "/api/health")
@@ -126,10 +135,48 @@ class TestAPI(unittest.TestCase):
         )
         self.assertEqual(code, 200)
         self.assertAlmostEqual(conv["target_sensitivity"], 0.3143, places=3)
+        self.assertEqual(conv["step_match"]["sensitivity"], 0.314)
 
         code, mat = self._req("POST", "/api/convert/matrix", {"cm_360": 51.95, "dpi": 800})
         self.assertEqual(code, 200)
         self.assertGreaterEqual(len(mat["rows"]), 7)
+
+    def test_stretched_profile_uses_current_metrics_and_yaw_in_matrix(self) -> None:
+        before = self._req("GET", "/api/profiles")[1]["settings"]
+        _, response = self._req("POST", "/api/profiles", {
+            "name": "自定义水平系数", "dpi": 1600, "sensitivity": 1.25, "m_yaw": 0.0165,
+            "zoom_mode": "mdh_0", "zoom_ratio": 1, "res_w": 1280, "res_h": 960,
+            "aspect_mode": "4:3_stretched", "cm_360": 51.95, "edpi": 800,
+        })
+        profile = response["profile"]
+        try:
+            self.assertEqual(profile["cm_360"], 27.71)
+            self.assertEqual(profile["edpi"], 2000)
+            self.assertEqual(profile["zoom_ratio"], 0.818933)
+            _, matrix = self._req("POST", "/api/convert/matrix", {
+                "cm_360": 914.4 / (2000 * 0.0165), "dpi": 1600, "cs2_m_yaw": 0.0165,
+            })
+            rows = {row["game_id"]: row for row in matrix["rows"]}
+            self.assertAlmostEqual(rows["cs2"]["sensitivity"], 1.25)
+            self.assertEqual(rows["cs2"]["yaw"], 0.0165)
+            self.assertEqual(rows["quake_source"]["yaw"], 0.022)
+        finally:
+            self._req("DELETE", f"/api/profiles/{profile['id']}")
+        self.assertEqual(self._req("GET", "/api/profiles")[1]["settings"], before)
+
+    def test_bad_inputs_rejected_without_saving(self) -> None:
+        for path, payload in (
+            ("/api/games/custom", {"name": "    ", "yaw": 0.022}),
+            ("/api/games/custom", {"name": "测试", "yaw": 0.022, "processes": 1}),
+            ("/api/calibrate/unknown", {
+                "mode": "manual", "current_sens": 1, "dpi": 800, "measured_cm": 42,
+                "target_cm_360": 45, "target_dpi": 0,
+            }),
+        ):
+            with self.subTest(path=path), self.assertRaises(urllib.error.HTTPError) as error:
+                self._req("POST", path, payload)
+            self.assertEqual(error.exception.code, 422)
+            error.exception.close()
 
     def test_psa_full_flow(self) -> None:
         code, init_data = self._req("POST", "/api/psa/init", {"mode": "pad", "dpi": 800, "pad_width_cm": 45})

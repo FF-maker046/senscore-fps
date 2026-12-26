@@ -373,6 +373,7 @@ window.PSAWizard = (function () {
 
   function init(settings) {
     if (settings && settings.dpi) state.dpi = settings.dpi;
+    if (settings && settings.m_yaw) state.m_yaw = settings.m_yaw;
     if (settings && settings.pad_width_cm) state.pad_width_cm = settings.pad_width_cm;
     render();
   }

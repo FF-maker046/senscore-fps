@@ -22,7 +22,7 @@ const RAD2DEG = 180 / Math.PI;
 const MAX_BULLET_HOLES = 150;
 const SIM_DPI_PRESETS = [400, 800, 1600, 3200];
 
-class Arena3DController {
+export class Arena3DController {
   constructor() {
     this.initialized = false;
     this.isActiveView = true;
@@ -32,13 +32,9 @@ class Arena3DController {
 
     // 读取用户保存的硬件基准 DPI
     let savedHwDpi = 800;
-    this._hasSavedHwDpi = false;
     try {
       const raw = Number(localStorage.getItem("senscore_hw_dpi"));
-      if (raw > 0) {
-        savedHwDpi = raw;
-        this._hasSavedHwDpi = true;
-      }
+      if (Number.isFinite(raw) && raw > 0) savedHwDpi = raw;
     } catch (_) {}
 
     // 同步自 CS2 工作台的核心参数（dpi 作为靶场模拟测试 DPI，hardware_dpi 为鼠标驱动实际 DPI）
@@ -70,6 +66,8 @@ class Arena3DController {
     this.scopeLevel = 0; // 0=腰射, 1=AWP 1x, 2=AWP 2x
     this.ammo = WEAPONS.ak47.magSize;
     this.reloading = false;
+    this.autoReloadTimer = null;
+    this.modeRevision = 0;
     this.reloadEndTs = 0;
     this.firing = false;
     this.lastShotTs = 0;
@@ -121,7 +119,17 @@ class Arena3DController {
     const root = document.getElementById("view-arena");
     if (!root) return;
     this._renderLayout(root);
-    this._initThree();
+    try {
+      this._initThree();
+    } catch (err) {
+      console.error("靶场初始化失败", err);
+      root.innerHTML = `
+        <h1 class="page-title">3D 靶场暂不可用</h1>
+        <p class="notice amber">无法初始化 3D 画面。请检查浏览器的图形加速和 WebGL 支持，重新启动后再试。</p>
+        <button class="btn btn-amber" id="arenaOpenStudio">继续使用 CS2 精调工作台</button>`;
+      document.getElementById("arenaOpenStudio").onclick = () => window.SensApp.switchView("view-cs2");
+      return;
+    }
     this._bindUIEvents();
     this._bindInputEvents();
     this._applyMode("calibrate", false);
@@ -138,7 +146,7 @@ class Arena3DController {
       <div class="page-header arena-header">
         <div>
           <h1 class="page-title">3D 实景 CS2 压枪与调敏靶场</h1>
-          <p class="page-subtitle">离线 WebGL 第一人称靶场 · 1:1 复刻 CS2 鼠标灵敏度公式、真实弹道与爆头判定，不用开游戏直接边打边调</p>
+          <p class="page-subtitle">离线模拟训练 · 先核对硬件 DPI，再用三轮扫射测试灵敏度</p>
         </div>
         <div class="header-actions">
           <button class="btn btn-ghost" id="arenaClearBtn">清孔 / 重置统计</button>
@@ -229,8 +237,8 @@ class Arena3DController {
           <!-- 未锁定提示遮罩 -->
           <div class="arena-lock-overlay" id="arenaLockOverlay">
             <div class="lock-card">
-              <div class="lock-title">点击进入 3D 压枪定敏靶场</div>
-              <div class="lock-sub">凭平时肌肉记忆扫射 10~20 发后松开左键，系统会立刻反推适合你的灵敏度<br/>按 <kbd>E</kbd> 无需退出锁定直接采纳推荐值并测下一轮 · 按 <kbd>ESC</kbd> 退出锁定</div>
+              <div class="lock-title" id="arenaLockTitle"></div>
+              <div class="lock-sub"><span id="arenaLockTip"></span><br/>按 <kbd>Esc</kbd> 释放鼠标，查看下方复盘</div>
               <button class="btn btn-amber btn-lg" id="arenaEnterBtn">开始压枪定敏</button>
             </div>
           </div>
@@ -245,13 +253,13 @@ class Arena3DController {
             </div>
 
             <div class="field">
-              <label>鼠标硬件基准 DPI（填鼠标驱动当前实际 DPI）</label>
+              <label for="arenaHwDpiInput">硬件 DPI（请按鼠标驱动设置填写）</label>
               <input class="input mono" id="arenaHwDpiInput" type="number" min="50" max="30000" step="50" value="${this.params.hardware_dpi}" />
             </div>
 
             <div class="field mt-12" style="margin-top:9px">
               <div class="row-inline" style="justify-content:space-between">
-                <label style="margin:0">靶场模拟测试 DPI（按 <kbd>V</kbd> 可直接循环）</label>
+                <label for="arenaDpiInput" style="margin:0">模拟 DPI（V 切换）</label>
                 <button class="btn btn-xs btn-ghost" id="arenaMatchCmBtn" title="保持当前 cm/360° 不变，自动换算 sensitivity">等速换算 sens</button>
               </div>
               <div class="row-inline" style="margin-top:4px;gap:6px">
@@ -305,15 +313,24 @@ class Arena3DController {
               <button class="btn btn-sm btn-ghost" id="arenaFollowBtn">准星随弹道 (F)</button>
             </div>
           </div>
+        </div>
 
-          <div class="card">
+        <div class="arena-review">
+          <div class="card" id="arenaScatterCard">
             <div class="card-title-row" style="margin-bottom:8px">
               <h2 class="card-title">2D 弹道对比复盘</h2>
               <span class="mono badge badge-cyan" id="arenaSprayScoreBadge">评分 --</span>
             </div>
             <canvas id="arenaScatterCanvas" width="260" height="190" class="scatter-canvas"></canvas>
-            <div class="card-hint mono mt-12" id="arenaScatterMeta" style="margin-top:6px">灰虚线=原始弹道 · 彩点=本轮实际落点</div>
-            <div class="comp-bar-wrap mt-12">
+            <div class="card-hint" id="arenaScatterMeta">灰虚线为原始弹道，彩点为本轮偏移</div>
+          </div>
+
+          <div class="card" id="arenaDiagCard">
+            <div class="card-title-row" style="margin-bottom:6px">
+              <h2 class="card-title" id="arenaDiagTitle">智能压枪定敏推荐</h2>
+              <span class="badge badge-amber" id="arenaDiagBadge">第 1 / 3 轮</span>
+            </div>
+            <div class="comp-bar-wrap" id="arenaCompletion">
               <div class="comp-bar-head">
                 <span>纵向压枪完成度</span>
                 <span class="mono" id="arenaCompPctText">--</span>
@@ -328,14 +345,7 @@ class Arena3DController {
                 <span>偏快/压过头</span>
               </div>
             </div>
-          </div>
-
-          <div class="card" id="arenaDiagCard">
-            <div class="card-title-row" style="margin-bottom:6px">
-              <h2 class="card-title">智能压枪定敏推荐</h2>
-              <span class="badge badge-amber" id="arenaDiagBadge">第 1 / 3 轮</span>
-            </div>
-            <div class="notice" id="arenaDiagBody" style="font-size:12px">对准靶墙按平时习惯扫射 8~15 发并松开左键，系统会通过最小二乘回归直接反推适合你的灵敏度。</div>
+            <div class="notice" id="arenaDiagBody" role="status"></div>
             <div id="arenaCalRoundsList" class="cal-rounds-list"></div>
             <div class="stack" style="gap:6px;margin-top:10px">
               <button class="btn btn-emerald hidden" id="arenaApplyDiagBtn" style="width:100%">一键应用建议灵敏度 (E)</button>
@@ -442,37 +452,29 @@ class Arena3DController {
     document.getElementById("arenaGuideBtn").addEventListener("click", () => this.toggleGuide());
     document.getElementById("arenaFollowBtn").addEventListener("click", () => this.toggleFollowRecoil());
 
-    const pushParam = () => {
-      this._updateHud();
-      if (window.CS2Studio && window.CS2Studio.applySettings) {
-        window.CS2Studio.applySettings({
-          dpi: this.params.dpi,
-          sensitivity: this.params.sensitivity,
-          zoom_ratio: this.params.zoom_ratio,
-          zoom_mode: "custom",
-          m_yaw: this.params.m_yaw,
-        });
-      }
+    const pushParam = (changes) => {
+      this.syncParams(changes);
+      window.CS2Studio?.applySettings(changes);
     };
+
+    const inputs = {
+      arenaHwDpiInput: "hardware_dpi", arenaDpiInput: "dpi", arenaSensInput: "sensitivity",
+      arenaZoomInput: "zoom_ratio", arenaMyawInput: "m_yaw",
+    };
+    for (const [id, key] of Object.entries(inputs)) {
+      const input = document.getElementById(id);
+      input.addEventListener("blur", () => {
+        if (!(input.valueAsNumber > 0)) input.value = this.params[key];
+      });
+    }
 
     document.getElementById("arenaHwDpiInput").addEventListener("input", (e) => {
       const v = parseFloat(e.target.value);
-      if (v > 0) {
-        this.params.hardware_dpi = v;
-        this._hasSavedHwDpi = true;
-        this.dpiAccum = { x: 0, y: 0 };
-        try { localStorage.setItem("senscore_hw_dpi", String(v)); } catch (_) {}
-        this._updateHud();
-      }
+      if (v > 0) this.setHardwareDpi(v);
     });
     document.getElementById("arenaDpiInput").addEventListener("input", (e) => {
       const v = parseFloat(e.target.value);
-      if (v > 0) {
-        this.params.dpi = v;
-        this.dpiAccum = { x: 0, y: 0 };
-        this._syncSimDpiActive();
-        pushParam();
-      }
+      if (v > 0) pushParam({ dpi: v });
     });
     document.getElementById("arenaSimDpiQuick").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-sdpi]");
@@ -482,26 +484,21 @@ class Arena3DController {
     document.getElementById("arenaMatchCmBtn").addEventListener("click", () => {
       // 等速换算：保持当前物理 cm/360° 不变，把 sensitivity 折算到硬件基准 DPI
       const eqSens = Number((this.params.sensitivity * (this.params.dpi / this.params.hardware_dpi)).toFixed(4));
-      this.params.dpi = this.params.hardware_dpi;
-      this.params.sensitivity = eqSens;
-      this.dpiAccum = { x: 0, y: 0 };
-      document.getElementById("arenaDpiInput").value = this.params.dpi;
-      document.getElementById("arenaSensInput").value = this.params.sensitivity;
-      this._syncSimDpiActive();
-      pushParam();
+      if (eqSens <= 0) return window.SensAPI.toast("等效灵敏度过小，请核对 DPI", "err");
+      pushParam({ dpi: this.params.hardware_dpi, sensitivity: eqSens });
       window.SensAPI.toast(`已等速换算至 ${this.params.hardware_dpi} DPI × ${eqSens.toFixed(4)}`, "ok");
     });
     document.getElementById("arenaSensInput").addEventListener("input", (e) => {
       const v = parseFloat(e.target.value);
-      if (v > 0) { this.params.sensitivity = v; pushParam(); }
+      if (v > 0) pushParam({ sensitivity: v });
     });
     document.getElementById("arenaZoomInput").addEventListener("input", (e) => {
       const v = parseFloat(e.target.value);
-      if (v > 0) { this.params.zoom_ratio = v; pushParam(); }
+      if (v > 0) pushParam({ zoom_ratio: v, zoom_mode: "custom" });
     });
     document.getElementById("arenaMyawInput").addEventListener("input", (e) => {
       const v = parseFloat(e.target.value);
-      if (v > 0) { this.params.m_yaw = v; pushParam(); }
+      if (v > 0) pushParam({ m_yaw: v });
     });
 
     document.querySelectorAll("[data-anudge]").forEach((btn) => {
@@ -509,15 +506,11 @@ class Arena3DController {
     });
 
     document.getElementById("arenaZoom081Btn").addEventListener("click", () => {
-      this.params.zoom_ratio = 0.818933;
-      document.getElementById("arenaZoomInput").value = "0.818933";
-      pushParam();
+      pushParam({ zoom_ratio: 0.818933, zoom_mode: "mdh_0" });
       window.SensAPI.toast("已设为 0% MDH 系数 0.818933", "ok");
     });
     document.getElementById("arenaZoom10Btn").addEventListener("click", () => {
-      this.params.zoom_ratio = 1.0;
-      document.getElementById("arenaZoomInput").value = "1.0";
-      pushParam();
+      pushParam({ zoom_ratio: 1, zoom_mode: "classic_1" });
       window.SensAPI.toast("已设为经典 1.0 系数", "ok");
     });
     document.getElementById("arenaCopyCmdBtn").addEventListener("click", () => {
@@ -526,6 +519,7 @@ class Arena3DController {
     });
     document.getElementById("arenaCopyHwEqCmdBtn").addEventListener("click", () => {
       const eqSens = Number((this.params.sensitivity * (this.params.dpi / this.params.hardware_dpi)).toFixed(4));
+      if (eqSens <= 0) return window.SensAPI.toast("等效灵敏度过小，请核对 DPI", "err");
       const cmd = `sensitivity ${eqSens}; zoom_sensitivity_ratio ${this.params.zoom_ratio}; m_yaw ${this.params.m_yaw}`;
       window.SensAPI.copyText(cmd, `免改驱动等效 (${this.params.hardware_dpi} DPI) CS2 命令`);
     });
@@ -551,6 +545,7 @@ class Arena3DController {
       if (overlay) overlay.classList.toggle("hidden", this.isLocked);
       if (!this.isLocked) {
         this.firing = false;
+        this._finalizeBurstIfReady();
       }
     });
 
@@ -585,7 +580,7 @@ class Arena3DController {
     });
 
     document.addEventListener("mouseup", (e) => {
-      if (e.button === 0) {
+      if (e.button === 0 && this.firing) {
         this.firing = false;
         this._finalizeBurstIfReady();
       }
@@ -609,18 +604,26 @@ class Arena3DController {
       else if (e.code === "KeyG") this.toggleGuide();
       else if (e.code === "KeyF") this.toggleFollowRecoil();
       else if (e.code === "KeyM") this.toggleMute();
-      else if (e.key === "[") this._nudgeSens(e.shiftKey ? -0.01 : -0.05);
-      else if (e.key === "]") this._nudgeSens(e.shiftKey ? 0.01 : 0.05);
+      else if (e.code === "BracketLeft") this._nudgeSens(e.shiftKey ? -0.01 : -0.05);
+      else if (e.code === "BracketRight") this._nudgeSens(e.shiftKey ? 0.01 : 0.05);
     });
   }
 
-  requestLock() {
+  async requestLock() {
     const canvas = document.getElementById("arenaCanvas");
     if (!canvas) return;
     this.audio.unlock();
     try {
-      canvas.requestPointerLock();
-    } catch (_) {}
+      await canvas.requestPointerLock({ unadjustedMovement: true });
+    } catch (err) {
+      if (err.name === "NotSupportedError") {
+        try {
+          await canvas.requestPointerLock();
+          return;
+        } catch (_) {}
+      }
+      window.SensAPI.toast("无法锁定鼠标，请点击画面重试或检查浏览器权限", "err");
+    }
   }
 
   _toggleFullscreen() {
@@ -660,12 +663,21 @@ class Arena3DController {
 
   switchWeapon(wid) {
     if (!WEAPONS[wid]) return;
+    if (this.mode === "calibrate" && wid === "awp") {
+      this._applyMode("awp_flick");
+      return;
+    }
+    const changed = wid !== this.weaponId;
+    clearTimeout(this.autoReloadTimer);
     this.weaponId = wid;
     this.scopeLevel = 0;
     this.reloading = false;
     this.firing = false;
     this.sprayIndex = 0;
+    this.currentBurstSamples = [];
+    this.hasBurstAnchor = false;
     this.ammo = WEAPONS[wid].magSize;
+    if (changed) this._resetStats();
     this._applyCameraFov();
 
     for (const k of WEAPON_ORDER) {
@@ -678,22 +690,34 @@ class Arena3DController {
   }
 
   _applyMode(mode, notify = true) {
+    this.modeRevision++;
+    clearTimeout(this.autoReloadTimer);
     this.mode = mode;
+    const [title, tip, action] = {
+      calibrate: ["三轮压枪定敏", "按习惯下拉扫射 8～15 发，松开左键后按 E 采纳建议。", "开始定敏"],
+      spray: ["自由压枪墙", "选择靶距，按 G 查看压枪引导，按 R 换弹清孔。", "开始压枪"],
+      flick: ["人形靶拉枪", "在目标之间快速转移准星，击杀 3 个目标后查看诊断。", "开始拉枪"],
+      tracking: ["移动跟枪", "持续追踪移动目标，尽量让准星保持在头部。", "开始跟枪"],
+      awp_flick: ["AWP 开镜甩狙", "用右键切换倍率，瞄准目标后按左键射击。", "开始甩狙"],
+    }[mode];
+    document.getElementById("arenaLockTitle").textContent = title;
+    document.getElementById("arenaLockTip").textContent = tip;
+    document.getElementById("arenaEnterBtn").textContent = action;
+    document.getElementById("arenaDiagTitle").textContent = title + " · 训练反馈";
+    const wallMode = mode === "spray" || mode === "calibrate";
+    document.getElementById("arenaScatterCard").classList.toggle("hidden", !wallMode);
+    document.getElementById("arenaCompletion").classList.toggle("hidden", !wallMode);
     document.querySelectorAll("#arenaModeSeg .seg-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.mode === mode);
     });
 
-    this.rangeEnv.sprayWallGroup.visible = mode === "spray" || mode === "calibrate";
-    document.getElementById("arenaDistSeg").style.opacity =
-      mode === "spray" || mode === "calibrate" ? "1" : "0.4";
-    this._clearBulletHoles();
+    this.rangeEnv.sprayWallGroup.visible = wallMode;
+    document.getElementById("arenaDistSeg").classList.toggle("hidden", !wallMode);
+    this.scopeLevel = 0;
+    this._applyCameraFov();
+    this._resetCalibration();
     this.camYawDeg = 0;
     this.camPitchDeg = 0;
-    this.sprayIndex = 0;
-    this.hasBurstAnchor = false;
-    this.currentBurstSamples = [];
-    this.recoilYawDeg = 0;
-    this.recoilPitchDeg = 0;
 
     if (mode === "calibrate") {
       if (this.weaponId === "awp") this.switchWeapon("ak47");
@@ -706,7 +730,6 @@ class Arena3DController {
       this.targets[2].alive = false;
       // 定敏模式默认关闭引导圈，测出真实手部压枪习惯
       if (this.showGuide) this.toggleGuide();
-      this._resetCalibration();
     } else if (mode === "spray") {
       this.rangeEnv.sprayWallGroup.position.z = -this.wallDist;
       this.targets[0].reset(3.2, -this.wallDist + 0.5, 100);
@@ -802,9 +825,7 @@ class Arena3DController {
 
   _nudgeSens(delta) {
     const next = Math.max(0.05, Math.min(20, Number((this.params.sensitivity + delta).toFixed(4))));
-    this.params.sensitivity = next;
-    document.getElementById("arenaSensInput").value = next;
-    this._updateHud();
+    this.syncParams({ sensitivity: next });
     this._showSensToast(`sensitivity ${next.toFixed(4)} (${delta > 0 ? "+" : ""}${delta})`);
     if (window.CS2Studio && window.CS2Studio.applySettings) {
       window.CS2Studio.applySettings({ sensitivity: next });
@@ -840,19 +861,10 @@ class Arena3DController {
   }
 
   _resetCalibration() {
-    this.calRounds = [];
-    this.calSummary = null;
-    this.lastSprayReport = null;
-    this.pendingRecSens = null;
-    this.currentBurstSamples = [];
-    this.lastBurstSamples = [];
-    this.spraySamples = [];
+    clearTimeout(this.autoReloadTimer);
     this.ammo = WEAPONS[this.weaponId].magSize;
     this.reloading = false;
-    this._clearBulletHoles();
-    this._drawScatterCanvas();
-    this._updateDiagnosisUI();
-    this._updateHud();
+    this._resetStats();
   }
 
   _resetStats() {
@@ -865,18 +877,24 @@ class Arena3DController {
     this.calRounds = [];
     this.calSummary = null;
     this.flickStats = { kills: 0, overshoots: 0, undershoots: 0, headshots: 0, totalHits: 0, totalShots: 0 };
+    this.lastYawSign = 0;
+    this.yawPeakPassedTarget = false;
+    this.hasBurstAnchor = false;
+    this.firing = false;
     this.sprayIndex = 0;
+    this.recoilYawDeg = 0;
+    this.recoilPitchDeg = 0;
+    this.sensBannerTimer = 0;
+    document.getElementById("arenaSensToast")?.classList.add("hidden");
     this._drawScatterCanvas();
     this._updateDiagnosisUI();
     this._updateHud();
   }
 
   _acceptRecommendedSens() {
-    const targetSens =
-      this.pendingRecSens ||
-      (this.calSummary ? this.calSummary.finalSens : null) ||
-      (this.lastDiagnosis && this.lastDiagnosis.ready ? this.lastDiagnosis.suggestedSens : null);
-    if (!targetSens || targetSens <= 0) return;
+    const targetSens = this.pendingRecSens;
+    if (!targetSens || targetSens <= 0 || this.firing) return;
+    clearTimeout(this.autoReloadTimer);
     const prev = this.params.sensitivity;
     this.params.sensitivity = Number(targetSens.toFixed(4));
     const sensEl = document.getElementById("arenaSensInput");
@@ -891,6 +909,9 @@ class Arena3DController {
       });
     }
     this.pendingRecSens = null;
+    this.lastSprayReport = null;
+    this.spraySamples = [];
+    if (this.mode !== "calibrate") this._resetStats();
     // 清孔并满弹，方便立刻测试下一轮手感
     this._clearBulletHoles();
     this.ammo = WEAPONS[this.weaponId].magSize;
@@ -898,12 +919,14 @@ class Arena3DController {
     this.sprayIndex = 0;
     this.hasBurstAnchor = false;
     this.currentBurstSamples = [];
+    this._updateDiagnosisUI();
     this._updateHud();
     this._showSensToast(`已采纳 ${prev.toFixed(4)} → ${this.params.sensitivity.toFixed(4)}，请继续扫射验证`, 2.6);
     window.SensAPI.toast(`已应用并同步至 CS2 工作台: ${this.params.sensitivity.toFixed(4)}`, "ok");
   }
 
   async _saveCalibratedProfile() {
+    const studio = window.CS2Studio?.getState();
     const sens = this.calSummary ? this.calSummary.finalSens : this.params.sensitivity;
     const cm360 = Number((914.4 / (this.params.dpi * sens * this.params.m_yaw)).toFixed(2));
     const edpi = Number((this.params.dpi * sens).toFixed(1));
@@ -914,13 +937,16 @@ class Arena3DController {
         dpi: this.params.dpi,
         sensitivity: sens,
         zoom_ratio: this.params.zoom_ratio,
-        zoom_mode: "custom",
+        zoom_mode: studio?.zoom_mode || "custom",
         m_yaw: this.params.m_yaw,
+        res_w: studio?.res_w,
+        res_h: studio?.res_h,
+        aspect_mode: studio?.aspect_mode,
         cm_360: cm360,
         edpi,
         note: `由 SensCore 3D 靶场压枪回归实测生成 (${this.calRounds.length} 轮)`,
       });
-      window.SensAPI.toast(`已保存至手感库：${sens.toFixed(4)}`, "ok");
+      window.SensAPI.toast(`已保存 ${sens.toFixed(4)} 并设为下次启动的默认档位`, "ok");
       if (window.ProfilesView) window.ProfilesView.reload();
     } catch (err) {
       window.SensAPI.toast(err.message, "err");
@@ -928,13 +954,13 @@ class Arena3DController {
   }
 
   _finalizeBurstIfReady() {
-    if (WEAPONS[this.weaponId].hasScope) return;
-    if (this.currentBurstSamples.length < 6) return;
-
-    const batch = this.currentBurstSamples.slice();
-    this.lastBurstSamples = batch;
+    const batch = this.currentBurstSamples;
     this.currentBurstSamples = [];
     this.hasBurstAnchor = false;
+    // 定敏和压枪墙按一次按住左键划分一组样本，快速再次开火也从第 1 发建立锚点。
+    if (this.mode === "calibrate" || this.mode === "spray") this.sprayIndex = 0;
+    if (WEAPONS[this.weaponId].hasScope || batch.length < 6 || this.calSummary) return;
+    this.lastBurstSamples = batch;
 
     const report = analyzeSprayBurst({
       samples: batch,
@@ -987,6 +1013,7 @@ class Arena3DController {
     for (const h of this.bulletHoles) {
       h.parent?.remove(h);
       h.geometry?.dispose();
+      h.material?.dispose();
     }
     this.bulletHoles = [];
   }
@@ -1021,7 +1048,7 @@ class Arena3DController {
     this.sprayIndex = Math.min(w.pattern.length - 1, this.sprayIndex + 1);
 
     // 只要不是单发狙且 shotIdx >= 1，无论命中靶墙还是人形靶均记录压枪物理样本
-    if (!w.hasScope && this.hasBurstAnchor && shotIdx >= 1) {
+    if (!w.hasScope && (this.mode === "calibrate" || this.mode === "spray") && this.hasBurstAnchor && shotIdx >= 1) {
       const reqPitchDeg = -rec.pitchDeg;
       const reqYawDeg = rec.yawDeg;
       const userPitchDeg = this.camPitchDeg - this.burstStartPitch;
@@ -1044,14 +1071,14 @@ class Arena3DController {
 
     this.audio.playShot(this.weaponId);
 
-    // AWP 开镜后开枪自动短暂退镜模拟拉栓
+    // 先按扣扳机时的开镜状态取散布，再自动退镜。
+    const spread = w.hasScope && this.scopeLevel === 0 ? w.hipInaccuracyDeg : w.inaccuracyDeg;
     if (w.hasScope && this.scopeLevel > 0) {
       this.scopeLevel = 0;
       this._applyCameraFov();
     }
 
     // 随机基础散布（AWP 未开镜大散布）
-    const spread = w.hasScope && this.scopeLevel === 0 ? w.hipInaccuracyDeg : w.inaccuracyDeg;
     const jitterYaw = (Math.random() - 0.5) * 2 * spread;
     const jitterPitch = (Math.random() - 0.5) * 2 * spread;
 
@@ -1112,7 +1139,9 @@ class Arena3DController {
               else this.flickStats.undershoots += 1;
             }
             this._updateDiagnosisUI();
+            const modeRevision = this.modeRevision;
             setTimeout(() => {
+              if (this.modeRevision !== modeRevision || target.alive) return;
               if (this.mode === "spray" && target.id === 0) target.reset(3.2, -this.wallDist + 0.5, 100);
               else if (this.mode === "flick" || this.mode === "awp_flick" || this.mode === "tracking") this._respawnSingleTarget(target);
             }, this.mode === "tracking" ? 300 : 120);
@@ -1124,7 +1153,7 @@ class Arena3DController {
     this._spawnTracer(muzzleWorld, endPt);
     if (this.ammo === 0) {
       this._finalizeBurstIfReady();
-      setTimeout(() => this._reload(), 120);
+      this.autoReloadTimer = setTimeout(() => this._reload(), 120);
     }
     this._updateHud();
   }
@@ -1147,6 +1176,7 @@ class Arena3DController {
       const old = this.bulletHoles.shift();
       old.parent?.remove(old);
       old.geometry?.dispose();
+      old.material?.dispose();
     }
   }
 
@@ -1297,7 +1327,7 @@ class Arena3DController {
   _updateDiagnosisUI() {
     const rep = this.lastSprayReport;
     const flickDiag = diagnoseSensitivity({
-      spraySamples: this.spraySamples,
+      spraySamples: this.mode === "spray" ? this.spraySamples : [],
       flickStats: this.flickStats,
       currentSens: this.params.sensitivity,
     });
@@ -1361,8 +1391,11 @@ class Arena3DController {
       badge.textContent = "3 轮已完成";
       body.className = "notice emerald";
       body.innerHTML = `<strong>${window.SensAPI.esc(this.calSummary.verdict)}</strong><br/>最佳一轮评分 ${this.calSummary.bestRound.sprayScore} 分${this.calSummary.improvementScore > 0 ? `（较首轮提升 +${this.calSummary.improvementScore} 分）` : ""}。按 <kbd>E</kbd> 或点下方按钮即可应用并同步 CS2 工作台。`;
-      btn.textContent = `一键应用黄金灵敏度 ${this.calSummary.finalSens.toFixed(4)} (E)`;
-      btn.classList.remove("hidden");
+      btn.textContent = `应用推荐灵敏度 ${this.calSummary.finalSens.toFixed(4)} (E)`;
+      btn.classList.toggle("hidden", this.pendingRecSens === null);
+      if (this.pendingRecSens === null) {
+        body.textContent = `已应用 ${this.calSummary.finalSens.toFixed(4)} · ${this.calSummary.finalCm360} cm/360°。可继续练习、保存档位或重新测试。`;
+      }
       return;
     }
 
@@ -1396,6 +1429,7 @@ class Arena3DController {
       body.className = flickDiag.direction === "keep" ? "notice emerald" : "notice amber";
       body.innerHTML = `<strong>${window.SensAPI.esc(flickDiag.summary)}</strong><br/>${window.SensAPI.esc(flickDiag.detail)}`;
       if (flickDiag.direction === "keep") {
+        this.pendingRecSens = null;
         btn.classList.add("hidden");
       } else {
         this.pendingRecSens = flickDiag.suggestedSens;
@@ -1408,7 +1442,9 @@ class Arena3DController {
     badge.className = "badge badge-amber";
     badge.textContent = this.mode === "calibrate" ? `第 ${Math.min(this.calRounds.length + 1, this.calTargetRounds)} / 3 轮` : "等待样本";
     body.className = "notice";
-    body.textContent = "对准靶墙按平时习惯扫射 8~15 发并松开左键，系统会通过最小二乘回归直接反推适合你的灵敏度。";
+    body.textContent = this.mode === "tracking" ? "跟随移动目标练习，观察击杀数和爆头率。"
+      : this.mode === "flick" || this.mode === "awp_flick" ? "击杀至少 3 个人形靶，查看拉枪诊断。"
+      : "对准靶墙按平时习惯扫射 8~15 发并松开左键，系统将根据压枪动作估算灵敏度。";
     btn.classList.add("hidden");
   }
 
@@ -1420,12 +1456,7 @@ class Arena3DController {
 
   _setSimDpi(newDpi, syncToStudio = true) {
     if (!(newDpi > 0)) return;
-    this.params.dpi = newDpi;
-    this.dpiAccum = { x: 0, y: 0 };
-    const inputEl = document.getElementById("arenaDpiInput");
-    if (inputEl) inputEl.value = newDpi;
-    this._syncSimDpiActive();
-    this._updateHud();
+    this.syncParams({ dpi: newDpi });
 
     const ratio = this.params.dpi / this.params.hardware_dpi;
     const pxPerStep = (this.params.sensitivity * this.params.m_yaw) / DEG_PER_PIXEL_1080P;
@@ -1511,8 +1542,11 @@ class Arena3DController {
   }
 
   _loop(ts) {
-    this.rafId = requestAnimationFrame((t) => this._loop(t));
+    this.rafId = null;
     if (!this.isActiveView) return;
+    this.rafId = requestAnimationFrame((t) => this._loop(t));
+    // 浏览参数时画面有遮罩，不需要持续满帧渲染。
+    if (!this.isLocked && ts - this.lastFrameTs < 100 && ts !== this.lastFrameTs) return;
 
     const dt = Math.min(0.05, Math.max(0.001, (ts - this.lastFrameTs) / 1000));
     this.lastFrameTs = ts;
@@ -1658,25 +1692,33 @@ class Arena3DController {
     if (!active && this.isLocked) {
       document.exitPointerLock?.();
     }
-    if (active) {
+    if (active && this.initialized) {
       this.lastFrameTs = performance.now();
       this._resize();
+      if (this.rafId === null) this._loop(this.lastFrameTs);
     }
+  }
+
+  setHardwareDpi(dpi) {
+    if (!(dpi > 0 && Number.isFinite(dpi))) return;
+    this.syncParams({ hardware_dpi: dpi });
+    try { localStorage.setItem("senscore_hw_dpi", String(dpi)); } catch (_) {}
   }
 
   syncParams(next) {
     if (!next) return;
-    if (next.dpi) {
-      const d = Number(next.dpi);
-      this.params.dpi = d;
-      if (!this._hasSavedHwDpi) {
-        this.params.hardware_dpi = d;
-      }
+    const previous = { ...this.params };
+    for (const key of Object.keys(this.params)) {
+      const value = Number(next[key]);
+      if (Number.isFinite(value) && value > 0) this.params[key] = value;
     }
-    if (next.sensitivity) this.params.sensitivity = Number(next.sensitivity);
-    if (next.zoom_ratio) this.params.zoom_ratio = Number(next.zoom_ratio);
-    if (next.m_yaw) this.params.m_yaw = Number(next.m_yaw);
+    const dpiChanged = previous.dpi !== this.params.dpi || previous.hardware_dpi !== this.params.hardware_dpi;
+    if (dpiChanged) this.dpiAccum = { x: 0, y: 0 };
     if (!this.initialized) return;
+    if (dpiChanged || previous.sensitivity !== this.params.sensitivity || previous.m_yaw !== this.params.m_yaw) {
+      // E 采纳建议时已更新本地灵敏度，工作台回传相同值不会清空正在进行的三轮记录。
+      this._resetStats();
+    }
     const setVal = (id, v) => {
       const el = document.getElementById(id);
       if (el && document.activeElement !== el) el.value = v;
@@ -1691,9 +1733,11 @@ class Arena3DController {
   }
 }
 
-window.Arena3D = new Arena3DController();
-if (document.readyState === "loading") {
-  document.addEventListener("DOMContentLoaded", () => window.Arena3D.init());
-} else {
-  window.Arena3D.init();
+if (typeof window !== "undefined") {
+  window.Arena3D = new Arena3DController();
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", () => window.Arena3D.init());
+  } else {
+    window.Arena3D.init();
+  }
 }

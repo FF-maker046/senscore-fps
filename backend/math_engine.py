@@ -131,11 +131,11 @@ def calc_basic_metrics(sensitivity: float, dpi: float, yaw: float) -> Dict[str, 
     sens = _require_positive(sensitivity, "灵敏度")
     dpi_v = _require_positive(dpi, "DPI")
     yaw_v = _require_positive(yaw, "yaw")
-    deg_per_count = sens * yaw_v
+    deg_per_count = _require_positive(sens * yaw_v, "每计数角度")
     counts_360 = 360.0 / deg_per_count
     in_360 = counts_360 / dpi_v
-    cm_360 = in_360 * CM_PER_INCH
-    edpi = sens * dpi_v
+    cm_360 = _require_positive(in_360 * CM_PER_INCH, "转身距离")
+    edpi = _require_positive(sens * dpi_v, "eDPI")
     return {
         "edpi": round(edpi, 2),
         "deg_per_count": round(deg_per_count, 6),
@@ -153,8 +153,7 @@ def _cs2_zoom_ratio_from_mode(
 ) -> float:
     """根据 CS2 开镜匹配模式计算精确的 zoom_sensitivity_ratio。
 
-    CS2 引擎原生zoom缩放基线本身就等于 tan(scoped_fov/2)/tan(hip_fov/2) * ratio，
-    其中“经典 1.0”对应引擎内部的 4:3 100% MDH 基准换算：
+    “经典 1.0”对应 4:3 基准下的视角倍率。
       引擎实际角度倍率(ratio=1.0) = (fov_43_scoped / 90.0)
       而 0% MDH (tan(scoped/2) / tan(hip/2)) 在 AWP 1x (40°) 下：
       ratio_0mdh = (tan(20°) / tan(45°)) / (40 / 90) = 0.8189330270989551
@@ -238,8 +237,10 @@ def analyze_cs2(
     visual_match_m_yaw = CS2_DEFAULT_YAW / stretch_factor
 
     basic = calc_basic_metrics(sens_v, dpi_v, myaw_v)
-    cm_360 = basic["cm_360"]
-    deg_per_count = basic["deg_per_count"]
+    # basic 中的数值已按展示精度舍入，后续计算仍使用原始参数。
+    deg_per_count = sens_v * myaw_v
+    cm_360 = 360.0 / deg_per_count / dpi_v * CM_PER_INCH
+    visual_match_cm = cm_360 * myaw_v / visual_match_m_yaw
 
     active_zoom_ratio = _cs2_zoom_ratio_from_mode(zoom_mode, zoom_ratio, render_ar)
     actual_hfov, actual_vfov = compute_fov_pair("hor_plus_43", CS2_HIPFIRE_FOV_43, render_ar)
@@ -259,7 +260,7 @@ def analyze_cs2(
         pixel_label = "正常细腻（无明显跳格）"
         pixel_advice = f"每次计数移动约 {pixels_per_count:.2f} 像素，实战几乎无像素跳跃。"
     else:
-        suggested_dpi = int(round(dpi_v * (2 if pixels_per_count <= 2.0 else 4)))
+        suggested_dpi = max(1, int(round(dpi_v * (2 if pixels_per_count <= 2.0 else 4))))
         suggested_sens = sens_v / (suggested_dpi / dpi_v)
         pixel_status = "warning"
         pixel_label = "存在潜在跳格风险"
@@ -289,9 +290,9 @@ def analyze_cs2(
     if is_stretched:
         stretch_advice = (
             f"当前为拉伸模式（横向视觉放大 {stretch_factor:.3f}×）。"
-            f"保持默认 m_yaw 0.022 可确保实际 360° 转身肌肉记忆与 16:9 / 其他 FPS 100% 一致（绝大多数职业哥选择）；"
-            f"若想让屏幕准星的横向移动手感与纵向视觉一致，可改用 m_yaw {visual_match_m_yaw:.5f}，"
-            f"但水平 cm/360° 会拉长至 {cm_360 * (CS2_DEFAULT_YAW / visual_match_m_yaw):.2f} cm。"
+            f"保持 m_yaw 不变可保留水平转身距离。"
+            f"若要匹配横纵视觉速度，使用 m_yaw {visual_match_m_yaw:.5f} 时，"
+            f"水平转身距离为 {visual_match_cm:.2f} cm/360°。"
         )
     else:
         stretch_advice = "当前为原生或黑边无拉伸显示，横向与纵向视觉比例 1:1，建议保持默认 m_yaw 0.022。"
@@ -347,7 +348,7 @@ def analyze_cs2(
             "stretch_factor": round(stretch_factor, 4),
             "default_m_yaw": CS2_DEFAULT_YAW,
             "visual_match_m_yaw": round(visual_match_m_yaw, 5),
-            "visual_match_cm_360": round(cm_360 * (CS2_DEFAULT_YAW / visual_match_m_yaw), 2),
+            "visual_match_cm_360": round(visual_match_cm, 2),
             "advice": stretch_advice,
         },
         "mousepad": {
@@ -484,11 +485,18 @@ def convert_sensitivity(
         raise ValueError(f"不支持的匹配方式: {match_method}")
 
     # 目标度/count = 源度/count * (源DPI / 目标DPI) * 视角匹配缩放倍率
-    target_deg_per_count = src_basic["deg_per_count"] * (src_dpi / dst_dpi) * scale_factor
+    target_deg_per_count = src_sens * src_yaw * (src_dpi / dst_dpi) * scale_factor
     target_sens = target_deg_per_count / dst_yaw
     dst_basic = calc_basic_metrics(target_sens, dst_dpi, dst_yaw)
 
     decimals = int(target_game.get("sens_decimals", 4))
+    # 以理想目标距离为基准，只衡量游戏滑块离散化带来的误差。
+    step = _require_positive(target_game.get("sens_step", 10 ** -decimals), "灵敏度步长")
+    stepped = max(1, math.floor(target_sens / step + 0.5)) * step
+    step_cm = 360.0 / (stepped * dst_yaw) / dst_dpi * CM_PER_INCH
+    display = f"{target_sens:.{decimals}f}"
+    if float(display) == 0:
+        display = f"{target_sens:.6g}"
     scopes = _build_target_scopes(
         target_game,
         target_sens,
@@ -513,12 +521,18 @@ def convert_sensitivity(
             "actual_hfov": round(src_hfov, 2),
             "actual_vfov": round(src_vfov, 2),
         },
-        "target_sensitivity": round(target_sens, max(decimals, 4)),
-        "target_sensitivity_display": f"{target_sens:.{decimals}f}",
+        "target_sensitivity": target_sens,
+        "target_sensitivity_display": display,
+        "step_match": {
+            "step": step,
+            "sensitivity": round(stepped, 10),
+            "cm_360": round(step_cm, 4),
+            "distance_error_pct": round((target_sens / stepped - 1.0) * 100, 4),
+        },
         "target_metrics": {
             **dst_basic,
             "dpi": dst_dpi,
-            "sensitivity": round(target_sens, 6),
+            "sensitivity": target_sens,
             "yaw": round(dst_yaw, 8),
             "actual_hfov": round(dst_hfov, 2),
             "actual_vfov": round(dst_vfov, 2),
@@ -614,13 +628,13 @@ def calibrate_unknown_game(
     if mode == "raw_input":
         if net_dx is None or abs(float(net_dx)) <= 0:
             raise ValueError("Raw Input 净水平位移 (net_dx) 必须大于 0")
-        counts_turn = abs(float(net_dx))
+        counts_turn = _require_positive(abs(float(net_dx)), "净水平计数")
         counts_360 = counts_turn * (360.0 / deg)
         measured_cm_360 = (counts_360 / dpi_v) * CM_PER_INCH
     elif mode == "manual":
         if measured_cm is None or float(measured_cm) <= 0:
             raise ValueError("实测移动距离 (cm) 必须大于 0")
-        measured_cm_360 = float(measured_cm) * (360.0 / deg)
+        measured_cm_360 = _require_positive(measured_cm, "实测移动距离") * (360.0 / deg)
         counts_360 = (measured_cm_360 / CM_PER_INCH) * dpi_v
     else:
         raise ValueError("mode 必须为 'raw_input' 或 'manual'")
@@ -630,9 +644,9 @@ def calibrate_unknown_game(
     sensitivity_ratio_to_cs2 = inferred_yaw / CS2_DEFAULT_YAW
 
     recommended_sens = None
-    target_dpi_val = float(target_dpi) if target_dpi is not None else dpi_v
-    if target_cm_360 is not None and float(target_cm_360) > 0:
-        t_cm = float(target_cm_360)
+    target_dpi_val = _require_positive(target_dpi, "目标 DPI") if target_dpi is not None else dpi_v
+    if target_cm_360 is not None:
+        t_cm = _require_positive(target_cm_360, "目标转身距离")
         t_counts_360 = (t_cm / CM_PER_INCH) * target_dpi_val
         recommended_sens = 360.0 / (t_counts_360 * inferred_yaw)
 

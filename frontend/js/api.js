@@ -18,6 +18,10 @@ window.SensAPI = (function () {
     }
     if (!resp.ok) {
       const msg = (data && (data.detail || data.message)) || `请求失败 (${resp.status})`;
+      if (Array.isArray(msg)) {
+        const fields = msg.map((item) => item.loc?.at(-1)).filter(Boolean);
+        throw new Error(`请检查输入参数 ${fields.join("、")}`);
+      }
       throw new Error(msg);
     }
     return data;
@@ -48,9 +52,16 @@ window.SensAPI = (function () {
       ta.style.opacity = "0";
       document.body.appendChild(ta);
       ta.select();
-      document.execCommand("copy");
-      ta.remove();
-      toast(`已复制${label}`, "ok");
+      let copied = false;
+      try {
+        copied = document.execCommand("copy");
+      } catch (_) {
+        copied = false;
+      } finally {
+        ta.remove();
+      }
+      if (copied) toast(`已复制${label}`, "ok");
+      else toast("复制失败，请检查剪贴板权限或手动复制", "err");
     }
   }
 

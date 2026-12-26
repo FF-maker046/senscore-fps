@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import tempfile
 import threading
 import time
 import uuid
@@ -12,6 +14,10 @@ from typing import Any, Dict, List, Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_PATH = PROJECT_ROOT / "data" / "state.json"
+
+
+class StateError(RuntimeError):
+    """本地数据不可用，禁止用新档案覆盖原文件。"""
 
 
 def _default_state() -> Dict[str, Any]:
@@ -53,38 +59,99 @@ class LocalStore:
     def __init__(self, path: Optional[Path] = None) -> None:
         env_path = os.environ.get("SENSCORE_DATA_PATH")
         self.path = Path(path) if path is not None else (Path(env_path) if env_path else DEFAULT_DATA_PATH)
+        self.backup = self.path.with_name(self.path.name + ".bak")
+        self.recovery_notice: Optional[str] = None
         self._lock = threading.Lock()
-        self._ensure_initialized()
+        if not self.path.exists() and not self.backup.exists():
+            self._atomic_write(_default_state())
 
-    def _ensure_initialized(self) -> None:
-        with self._lock:
-            if not self.path.exists():
-                self._atomic_write(_default_state())
+    @staticmethod
+    def _replace(path: Path, content: bytes) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fh = tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", suffix=".tmp", delete=False)
+        tmp = Path(fh.name)
+        try:
+            with fh:
+                fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    @staticmethod
+    def _decode(content: bytes) -> Dict[str, Any]:
+        data = json.loads(content.decode("utf-8-sig"))
+        if not isinstance(data, dict) or not isinstance(data.get("settings"), dict):
+            raise ValueError("个人设置格式不正确")
+        defaults = _default_state()
+        for key in ("profiles", "custom_games", "psa_sessions", "calibration_history"):
+            items = data.setdefault(key, defaults[key])
+            if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+                raise ValueError(f"{key} 格式不正确")
+        for key, value in defaults["settings"].items():
+            data["settings"].setdefault(key, value)
+
+        def require_positive(item: Dict[str, Any], *keys: str) -> None:
+            for key in keys:
+                value = item.get(key)
+                if type(value) not in (int, float) or not (0 < value < math.inf):
+                    raise ValueError(f"{key} 数值不正确")
+
+        require_positive(data["settings"], "dpi", "pad_width_cm")
+        for item in data["profiles"] + data["custom_games"]:
+            if not all(isinstance(item.get(k), str) and item[k] for k in ("id", "name")):
+                raise ValueError("档位或自定义游戏缺少标识和名称")
+        for profile in data["profiles"]:
+            for key in ("game_id", "m_yaw", "res_w", "res_h", "aspect_mode"):
+                profile.setdefault(key, defaults["profiles"][0][key])
+            profile.setdefault("zoom_ratio", 1.0)
+            profile.setdefault("zoom_mode", "custom")
+            require_positive(profile, "dpi", "sensitivity", "m_yaw", "zoom_ratio", "res_w", "res_h")
+            if not isinstance(profile.get("aspect_mode"), str):
+                raise ValueError("档位缺少画面比例")
+        for game in data["custom_games"]:
+            require_positive(game, "yaw")
+            if not isinstance(game.get("processes", []), list):
+                raise ValueError("自定义游戏的进程列表格式不正确")
+        return data
 
     def _atomic_write(self, data: Dict[str, Any]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.path.with_suffix(".json.tmp")
-        with tmp_path.open("w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=2)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, self.path)
+        try:
+            content = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+            self._decode(content)
+            if self.path.exists():
+                previous = self.path.read_bytes()
+                self._decode(previous)
+                self._replace(self.backup, previous)
+            self._replace(self.path, content)
+        except (OSError, ValueError) as exc:
+            raise StateError("无法保存个人设置，请检查数据文件和目录权限。") from exc
 
     def _load(self) -> Dict[str, Any]:
-        if not self.path.exists():
-            state = _default_state()
-            self._atomic_write(state)
-            return state
         try:
-            with self.path.open("r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        except (OSError, json.JSONDecodeError):
-            data = _default_state()
-            self._atomic_write(data)
-        defaults = _default_state()
-        for k, v in defaults.items():
-            data.setdefault(k, v)
-        return data
+            original = self.path.read_bytes()
+        except FileNotFoundError:
+            original = None
+        except OSError as exc:
+            raise StateError("无法读取个人设置，请检查数据文件权限。") from exc
+        if original is not None:
+            try:
+                return self._decode(original)
+            except ValueError:
+                pass
+        # 只在文件缺失或解析失败时恢复，临时读写错误不能触发重置。
+        try:
+            previous = self.backup.read_bytes()
+            recovered = self._decode(previous)
+            if original is not None:
+                damaged = self.path.with_name(f"{self.path.name}.corrupt-{uuid.uuid4().hex[:8]}")
+                self._replace(damaged, original)
+            self._replace(self.path, previous)
+            self.recovery_notice = "个人数据文件异常，已从上一次有效备份恢复。请核对最近保存的档位。"
+            return recovered
+        except (OSError, ValueError) as exc:
+            raise StateError("个人数据无法恢复。请检查 state.json 和 state.json.bak，原文件未被重置。") from exc
 
     def get_settings(self) -> Dict[str, Any]:
         with self._lock:
@@ -130,6 +197,7 @@ class LocalStore:
             }
             state["profiles"].insert(0, item)
             state["settings"]["active_profile_id"] = item["id"]
+            state["settings"]["dpi"] = item["dpi"]
             self._atomic_write(state)
             return item
 
@@ -155,6 +223,8 @@ class LocalStore:
                 state["settings"]["active_profile_id"] = (
                     state["profiles"][0]["id"] if state["profiles"] else None
                 )
+                if state["profiles"]:
+                    state["settings"]["dpi"] = state["profiles"][0]["dpi"]
             self._atomic_write(state)
             return True
 

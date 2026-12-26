@@ -9,7 +9,7 @@ venv/
 
 # Runtime & user local data
 .runtime/
-data/state.json
+data/state.json*
 data/*.tmp
 *.log
 

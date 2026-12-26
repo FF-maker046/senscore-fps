@@ -18,10 +18,20 @@ window.CS2Studio = (function () {
   };
 
   let timer = null;
+  let analysisRevision = 0;
   let proBenchmarks = [];
   let resPresets = [];
 
+  function setResultReady(ready) {
+    if (!ready) state.lastResult = null;
+    for (const id of ["cs2CopyCmdBtn", "cs2CopySnippetBtn", "cs2ApplyVisualYawBtn", "cs2SaveProfileBtn", "cs2ExportBtn"]) {
+      document.getElementById(id).disabled = !ready;
+    }
+  }
+
   function scheduleAnalyze() {
+    analysisRevision++;
+    setResultReady(false);
     clearTimeout(timer);
     timer = setTimeout(analyze, 80);
   }
@@ -246,6 +256,31 @@ window.CS2Studio = (function () {
     const zoomInput = document.getElementById("cs2ZoomInput");
     const myawInput = document.getElementById("cs2MyawInput");
 
+    const fields = [
+      [dpiInput, "dpi"], [sensInput, "sensitivity"], [padInput, "pad_width_cm"],
+      [zoomInput, "zoom_ratio"], [myawInput, "m_yaw"],
+    ];
+    for (const [input, key] of fields) {
+      input.addEventListener("input", () => {
+        if (input.valueAsNumber > 0) {
+          input.removeAttribute("aria-invalid");
+          return;
+        }
+        input.setAttribute("aria-invalid", "true");
+        clearTimeout(timer);
+        analysisRevision++;
+        setResultReady(false);
+        document.getElementById("cs2ConsoleCmd").textContent = "请输入大于 0 的数值";
+        document.getElementById("cs2SnippetBox").value = "";
+      });
+      input.addEventListener("blur", () => {
+        if (input.valueAsNumber > 0) return;
+        input.value = state[key];
+        input.removeAttribute("aria-invalid");
+        scheduleAnalyze();
+      });
+    }
+
     dpiInput.addEventListener("input", () => {
       const v = parseFloat(dpiInput.value);
       if (v > 0) {
@@ -305,6 +340,12 @@ window.CS2Studio = (function () {
         state.pad_width_cm = v;
         syncPadActive();
         scheduleAnalyze();
+      }
+    });
+    padInput.addEventListener("change", () => {
+      if (Number(padInput.value) > 0) {
+        SensAPI.put("/api/settings", { pad_width_cm: state.pad_width_cm })
+          .catch((err) => SensAPI.toast(err.message, "err"));
       }
     });
 
@@ -393,13 +434,12 @@ window.CS2Studio = (function () {
     if (newDpi <= 0) return;
     const oldEdpi = state.dpi * state.sensitivity;
     state.dpi = newDpi;
-    state.sensitivity = +(oldEdpi / newDpi).toFixed(4);
+    state.sensitivity = Number((oldEdpi / newDpi).toPrecision(12));
     document.getElementById("cs2DpiInput").value = newDpi;
     document.getElementById("cs2SensInput").value = state.sensitivity;
     document.getElementById("cs2SensRange").value = Math.min(5, Math.max(0.1, state.sensitivity));
     syncDpiActive();
-    SensAPI.put("/api/settings", { dpi: newDpi }).catch(() => {});
-    SensAPI.toast(`已无损切换至 ${newDpi} DPI，eDPI 保持 ${oldEdpi.toFixed(0)}`, "ok");
+    SensAPI.toast(`本次切换至 ${newDpi} DPI，eDPI 保持 ${oldEdpi.toFixed(0)}`, "ok");
     scheduleAnalyze();
   }
 
@@ -420,7 +460,9 @@ window.CS2Studio = (function () {
     const halfX = xOf(cm360 * 0.5);
 
     const ticks = [];
-    for (let cm = 0; cm <= Math.ceil(maxCm / 10) * 10; cm += 10) {
+    const tickStep = Math.max(10, Math.ceil(maxCm / 100) * 10);
+    for (let i = 0; i <= 10; i++) {
+      const cm = i * tickStep;
       if (cm > maxCm) break;
       const x = xOf(cm);
       ticks.push(`
@@ -567,6 +609,9 @@ window.CS2Studio = (function () {
   }
 
   async function analyze() {
+    clearTimeout(timer);
+    const revision = ++analysisRevision;
+    setResultReady(false);
     try {
       const res = await SensAPI.post("/api/cs2/analyze", {
         dpi: state.dpi,
@@ -580,9 +625,11 @@ window.CS2Studio = (function () {
         monitor_ar: state.monitor_ar,
         pad_width_cm: state.pad_width_cm,
       });
+      if (revision !== analysisRevision) return;
       updateUI(res);
+      setResultReady(true);
     } catch (err) {
-      SensAPI.toast(err.message, "err");
+      if (revision === analysisRevision) SensAPI.toast(err.message, "err");
     }
   }
 
@@ -635,7 +682,8 @@ window.CS2Studio = (function () {
   }
 
   async function exportCfg() {
-    if (!state.lastResult) return;
+    const result = state.lastResult;
+    if (!result) return;
     let info = state.cfgInfo;
     if (!info) {
       try {
@@ -647,6 +695,7 @@ window.CS2Studio = (function () {
       SensAPI.toast("未检测到本机 CS2 cfg 目录，请先复制控制台命令使用", "err");
       return;
     }
+    if (result !== state.lastResult) return;
     const ok = await SensAPI.confirmModal(
       "安全导出 senscore_cs2.cfg",
       `将仅在以下目录创建/更新独立文件 <strong>senscore_cs2.cfg</strong>（<span style="color:#6ee7b7">绝不修改您的 autoexec.cfg</span>）：<br/><br/><span class="mono">${SensAPI.esc(info.cfg_dir)}\\senscore_cs2.cfg</span><br/><br/>内容：<br/><span class="mono">${SensAPI.esc(state.lastResult.console_cmd)}</span>`,
@@ -656,9 +705,9 @@ window.CS2Studio = (function () {
     try {
       const out = await SensAPI.post("/api/cs2/export-cfg", {
         cfg_dir: info.cfg_dir,
-        sensitivity: state.sensitivity,
-        zoom_ratio: state.zoom_ratio,
-        m_yaw: state.m_yaw,
+        sensitivity: result.sensitivity,
+        zoom_ratio: result.zoom_ratio,
+        m_yaw: result.m_yaw,
       });
       const notice = document.getElementById("cs2CfgNotice");
       notice.classList.remove("hidden", "amber");
@@ -688,16 +737,27 @@ window.CS2Studio = (function () {
         aspect_mode: state.aspect_mode,
         cm_360: state.lastResult.basic.cm_360,
         edpi: state.lastResult.basic.edpi,
-        note: `AWP 0%MDH=${state.zoom_ratio} | ${resPresets.find((p) => p.id === state.res_preset_id)?.label || ""}`,
+        note: `zoom_ratio=${state.zoom_ratio} | ${resPresets.find((p) => p.id === state.res_preset_id)?.label || ""}`,
       });
-      SensAPI.toast("已保存到个人手感库", "ok");
+      SensAPI.toast("已保存并设为下次启动的默认档位", "ok");
       if (window.ProfilesView) window.ProfilesView.reload();
     } catch (err) {
       SensAPI.toast(err.message, "err");
     }
   }
 
-  function applySettings({ dpi, sensitivity, zoom_ratio, zoom_mode, m_yaw, pad_width_cm }) {
+  function applySettings({ dpi, sensitivity, zoom_ratio, zoom_mode, m_yaw, pad_width_cm, res_w, res_h, aspect_mode }) {
+    if (res_w && res_h && aspect_mode) {
+      const preset = resPresets.find((p) =>
+        p.res_w === res_w && p.res_h === res_h && p.aspect_mode === aspect_mode
+      );
+      const select = document.getElementById("cs2ResSelect");
+      select.querySelector('[value="profile"]')?.remove();
+      if (!preset) select.add(new Option(`${res_w}×${res_h}（${aspect_mode}）`, "profile"));
+      state.res_preset_id = preset?.id || "profile";
+      select.value = state.res_preset_id;
+      Object.assign(state, { res_w, res_h, aspect_mode });
+    }
     if (dpi) {
       state.dpi = dpi;
       document.getElementById("cs2DpiInput").value = dpi;
@@ -728,13 +788,13 @@ window.CS2Studio = (function () {
     analyze();
   }
 
-  function init(gamesResp, settings) {
+  function init(gamesResp, settings, activeProfile) {
     proBenchmarks = gamesResp.cs2_pro_benchmarks || [];
     resPresets = gamesResp.cs2_res_presets || [];
     if (settings && settings.dpi) state.dpi = settings.dpi;
     if (settings && settings.pad_width_cm) state.pad_width_cm = settings.pad_width_cm;
     renderShell();
-    analyze();
+    applySettings(activeProfile || {});
   }
 
   return {

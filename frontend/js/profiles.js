@@ -6,33 +6,43 @@ window.ProfilesView = (function () {
     customGames: [],
     settings: {},
     matrix: null,
+    baseline: null,
     r6Mult: 0.02,
   };
 
+  let reloadRevision = 0;
   async function reload() {
+    const revision = ++reloadRevision;
     try {
       const [pRes, gRes] = await Promise.all([
         SensAPI.get("/api/profiles"),
         SensAPI.get("/api/games"),
       ]);
+      if (revision !== reloadRevision) return;
+      const cs2 = window.CS2Studio.getState();
+      const baseline = cs2.dpi * cs2.sensitivity * cs2.m_yaw;
+      const matrix = await SensAPI.post("/api/convert/matrix", {
+        cm_360: 914.4 / baseline,
+        dpi: cs2.dpi,
+        cs2_m_yaw: cs2.m_yaw,
+        r6_multiplier_unit: state.r6Mult,
+      });
+      if (revision !== reloadRevision) return;
       state.profiles = pRes.profiles || [];
       state.settings = pRes.settings || {};
       state.customGames = gRes.custom || [];
-
-      const active = state.profiles.find((p) => p.id === state.settings.active_profile_id) || state.profiles[0];
-      const cs2 = window.CS2Studio ? window.CS2Studio.getState() : null;
-      const baseCm = cs2 && cs2.lastResult ? cs2.lastResult.basic.cm_360 : (active ? active.cm_360 : 51.95);
-      const baseDpi = cs2 ? cs2.dpi : (active ? active.dpi : 800);
-
-      state.matrix = await SensAPI.post("/api/convert/matrix", {
-        cm_360: baseCm,
-        dpi: baseDpi,
-        r6_multiplier_unit: state.r6Mult,
-      });
+      state.baseline = baseline;
+      state.matrix = matrix;
       render();
     } catch (err) {
-      SensAPI.toast(err.message, "err");
+      if (revision === reloadRevision) SensAPI.toast(err.message, "err");
     }
+  }
+
+  function speedComparison(p) {
+    const change = (p.dpi * p.sensitivity * p.m_yaw / state.baseline - 1) * 100;
+    if (Math.abs(change) < 0.05) return "与工作台等速";
+    return `比工作台${change > 0 ? "快" : "慢"} ${Math.abs(change).toFixed(1)}%`;
   }
 
   function render() {
@@ -43,7 +53,7 @@ window.ProfilesView = (function () {
       <div class="page-header">
         <div>
           <h1 class="page-title">手感库 & 全游戏总表</h1>
-          <p class="page-subtitle">统一管理个人常用手感档位，一键生成所有内置 FPS 与自定义标定游戏的对照设置表</p>
+          <p class="page-subtitle">按水平转身速度对比工作台。试用仅本次生效，设为默认后将在下次启动时恢复。</p>
         </div>
         <div class="header-actions">
           <button class="btn btn-ghost" id="profRefreshBtn">刷新对照矩阵</button>
@@ -63,13 +73,18 @@ window.ProfilesView = (function () {
                 : state.profiles
                     .map(
                       (p) => `
-                  <div class="notice" style="display:flex;justify-content:space-between;align-items:center;gap:10px;${p.id === activeId ? "border-color:rgba(245,158,11,0.5);background:rgba(245,158,11,0.08)" : ""}">
-                    <div>
-                      <div style="font-weight:650;color:#fff">${SensAPI.esc(p.name)} ${p.id === activeId ? '<span class="badge badge-amber" style="margin-left:6px">当前</span>' : ""}</div>
-                      <div class="mono card-hint" style="margin-top:4px">DPI ${p.dpi} · sens ${p.sensitivity} · eDPI ${p.edpi} · ${p.cm_360} cm/360°</div>
+                  <div class="notice profile-item ${p.id === activeId ? "amber" : ""}">
+                    <div class="profile-heading">
+                      <strong>${SensAPI.esc(p.name)} ${p.id === activeId ? '<span class="badge badge-amber">默认</span>' : ""}</strong>
+                      <span class="badge badge-cyan">${speedComparison(p)}</span>
+                    </div>
+                    <div class="mono profile-metrics">
+                      <span>${p.dpi} DPI × ${p.sensitivity} · eDPI ${p.edpi} · ${p.cm_360} cm/360°</span>
+                      <span>${p.res_w}×${p.res_h} ${p.aspect_mode.includes("stretched") ? "拉伸" : p.aspect_mode.includes("blackbars") ? "黑边" : "原生"} · m_yaw ${p.m_yaw} · 开镜 ${p.zoom_ratio}</span>
                     </div>
                     <div class="row-inline">
-                      <button class="btn btn-xs btn-amber" data-load-prof="${SensAPI.esc(p.id)}">加载到 CS2</button>
+                      <button class="btn btn-xs btn-amber" data-try-prof="${SensAPI.esc(p.id)}">靶场试用</button>
+                      <button class="btn btn-xs btn-ghost" data-load-prof="${SensAPI.esc(p.id)}">${p.id === activeId ? "加载至工作台" : "加载并设为默认"}</button>
                       <button class="btn btn-xs btn-rose" data-del-prof="${SensAPI.esc(p.id)}">删除</button>
                     </div>
                   </div>
@@ -164,19 +179,23 @@ window.ProfilesView = (function () {
       reload();
     });
 
+    root.querySelectorAll("[data-try-prof]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const profile = state.profiles.find((p) => p.id === btn.dataset.tryProf);
+        if (!profile) return;
+        window.CS2Studio.applySettings(profile);
+        window.SensApp.switchView(window.Arena3D?.initialized ? "view-arena" : "view-cs2");
+        SensAPI.toast(`正在试用 ${profile.name}，默认档位未变`, "ok");
+      });
+    });
+
     root.querySelectorAll("[data-load-prof]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const id = btn.dataset.loadProf;
         try {
           const res = await SensAPI.put(`/api/profiles/${id}/activate`);
           const p = res.profile;
-          window.CS2Studio.applySettings({
-            dpi: p.dpi,
-            sensitivity: p.sensitivity,
-            zoom_ratio: p.zoom_ratio,
-            zoom_mode: p.zoom_mode,
-            m_yaw: p.m_yaw,
-          });
+          window.CS2Studio.applySettings(p);
           window.SensApp.switchView("view-cs2");
           SensAPI.toast(`已加载档位：${p.name}`, "ok");
         } catch (err) {

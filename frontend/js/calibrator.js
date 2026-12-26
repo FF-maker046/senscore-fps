@@ -260,14 +260,15 @@ window.CalibratorView = (function () {
                 标称 ${res.nominal_dpi} · 偏差 ${res.deviation_pct > 0 ? "+" : ""}${res.deviation_pct}% · 测量计数 ${res.measured_counts}
               </div>
             </div>
-            <button class="btn btn-emerald btn-lg" id="dpiSyncGlobalBtn">将真实 DPI 同步至 CS2 工作台</button>
+            <button class="btn btn-emerald btn-lg" id="dpiSyncGlobalBtn">同步至工作台和靶场硬件 DPI</button>
           </div>
         `;
         document.getElementById("dpiSyncGlobalBtn").addEventListener("click", () => {
           const rounded = Math.round(res.true_dpi);
+          if (rounded <= 0) return SensAPI.toast("测量值过小，请重新测量", "err");
+          window.Arena3D?.setHardwareDpi(rounded);
           window.CS2Studio.applySettings({ dpi: rounded });
-          SensAPI.put("/api/settings", { dpi: rounded }).catch(() => {});
-          SensAPI.toast(`已同步真实 DPI: ${rounded}`, "ok");
+          SensAPI.toast(`已更新硬件 DPI 和当前工作台参数为 ${rounded}，默认档位未变`, "ok");
         });
       } catch (err) {
         SensAPI.toast(err.message, "err");
@@ -357,6 +358,7 @@ window.CalibratorView = (function () {
 
   function startPolling() {
     stopPolling();
+    if (!document.getElementById("view-calibrator").classList.contains("active")) return;
     const tick = async () => {
       const dpiEl = document.getElementById("rawDpi") || document.getElementById("dpiNominal");
       const dpi = dpiEl ? parseFloat(dpiEl.value) || 800 : 800;
