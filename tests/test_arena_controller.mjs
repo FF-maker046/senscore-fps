@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { PerspectiveCamera } from "../frontend/vendor/three.module.min.js";
 import { Arena3DController } from "../frontend/js/arena_3d/arena.js";
+import { buildViewScene } from "../frontend/js/arena_3d/finishes.js";
+import { createWeaponViewModel } from "../frontend/js/arena_3d/models.js";
 import { WEAPONS, computeSimulatedMouseDeltaDeg } from "../frontend/js/arena_3d/weapons.js";
 
 // 使用真实的相机、射线和采样流程，无需 WebGL 上下文或浏览器存储。
@@ -28,7 +30,6 @@ function createArena(t) {
   arena.camera = new PerspectiveCamera();
   arena.rangeEnv = { sprayWallGroup: { visible: false } };
   arena.audio.setMuted(true);
-  arena._spawnTracer = () => {};
   arena.initialized = true;
   return arena;
 }
@@ -43,6 +44,35 @@ function fireBurst(arena, control = 1) {
   }
   arena._finalizeBurstIfReady();
 }
+
+test("inspection and reload animate the view model without redirecting the first shot", (t) => {
+  const arena = createArena(t);
+  Object.assign(arena, buildViewScene(arena.camera));
+  const model = createWeaponViewModel("ak47");
+  arena.weaponModels.ak47 = model;
+  arena.weaponGroup.add(model.root);
+  t.mock.method(Math, "random", () => 0.5);
+  arena._inspectWeapon();
+  arena._poseWeapon(arena.inspectStartTs + 1000);
+  assert.equal(arena.inspecting, true);
+  assert.ok(arena.weaponGroup.rotation.y > 1);
+  assert.equal(arena.ammo, 30);
+
+  arena.lastShotTs = -Infinity;
+  arena._tryFire();
+  assert.equal(arena.inspecting, false);
+  assert.ok(arena.weaponGroup.rotation.y < 0.2);
+  assert.equal(arena.ammo, 29);
+  assert.equal(arena.raycaster.ray.direction.z, -1);
+
+  arena._reload();
+  arena._inspectWeapon();
+  assert.equal(arena.inspectStartTs, null);
+  arena._poseWeapon(arena.reloadEndTs - WEAPONS.ak47.reloadMs / 2);
+  assert.ok(model.magazine.position.y < -300);
+  arena._poseWeapon(arena.reloadEndTs);
+  assert.equal(model.magazine.position.length(), 0);
+});
 
 test("a short tap does not suppress the next burst before recoil recovery", (t) => {
   const arena = createArena(t);

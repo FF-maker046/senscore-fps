@@ -3,12 +3,88 @@ const assert = require("node:assert/strict");
 const { chromium } = require("playwright");
 const base = process.argv[2];
 
+async function checkArena(page, screenshot) {
+  await page.waitForFunction(() => window.Arena3D?.initialized);
+  const stage = page.locator("#arenaStage");
+  const restorePose = () => page.waitForFunction(() => !window.Arena3D.inspecting);
+  await page.click("#arenaInspectBtn");
+  await page.waitForSelector("#arenaStage.inspecting");
+  assert.equal(await page.isVisible("#arenaEnterBtn"), false);
+  await page.keyboard.press("KeyI");
+  await restorePose();
+  assert.equal(await page.isVisible("#arenaEnterBtn"), true);
+
+  await page.click('#arenaModeSeg [data-mode="spray"]');
+  for (const dist of [10, 25, 15]) {
+    await page.click(`#arenaDistSeg [data-d="${dist}"]`);
+    const hit = await page.evaluate(() => {
+      const a = window.Arena3D;
+      a.raycaster.setFromCamera({ x: 0, y: 0 }, a.camera);
+      const wall = a.rangeEnv.wallMesh;
+      const { point } = a.raycaster.intersectObject(wall, false)[0];
+      return [point.x, point.y, point.z, a.targets[0].group.position.z];
+    });
+    assert.deepEqual(hit, [0, 1.62, -dist, -dist + 0.5]);
+  }
+  await page.keyboard.press("Digit2");
+  await page.click('#arenaModeSeg [data-mode="flick"]');
+  await page.waitForFunction(() => !window.Arena3D.previewDirty);
+  assert.equal(await page.textContent("#hudWeapon"), "M4A4");
+  assert.equal(await page.evaluate(() => window.Arena3D.targets.filter(t => t.alive).length), 3);
+  await screenshot("arena-flick");
+  const view = () => page.evaluate(() => {
+    const a = window.Arena3D;
+    return [a.camera.matrixWorld.toArray(), a.camera.fov, ...a.targets.map(t => t.group.position.toArray())];
+  });
+  const before = await view();
+  await page.click("#arenaTargetBtn");
+  await page.waitForSelector("#arenaStage.previewing-target");
+  await page.waitForFunction(() => !window.Arena3D.previewDirty);
+  assert.equal(await page.isVisible("#arenaCrosshair"), false);
+  await screenshot("arena-human");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !window.Arena3D.previewTarget);
+  assert.deepEqual(await view(), before);
+
+  await page.keyboard.press("Digit3");
+  assert.equal(await page.textContent("#hudWeapon"), "M4A1-S");
+  await page.click('#arenaModeSeg [data-mode="awp_flick"]');
+  assert.equal(await page.textContent("#hudWeapon"), "AWP");
+  await page.click("#arenaTargetBtn");
+  await page.click("#arenaEnterBtn");
+  await page.waitForFunction(() => window.Arena3D.isLocked);
+  assert.equal(await page.evaluate(() => window.Arena3D.previewTarget), null);
+  await page.evaluate(() => window.Arena3D.audio.setMuted(true));
+  await page.mouse.click(350, 320, { button: "right" });
+  await page.waitForSelector("#awpScopeOverlay");
+  assert.equal(await page.evaluate(() => window.Arena3D.weaponGroup.visible), false);
+  await page.mouse.click(350, 320, { button: "right" });
+  assert.equal(await page.evaluate(() => window.Arena3D.scopeLevel), 2);
+  await page.mouse.click(350, 320);
+  await page.waitForSelector("#awpScopeOverlay", { state: "hidden" });
+  assert.equal(await page.evaluate(() => window.Arena3D.weaponGroup.visible), true);
+  assert.equal(await page.evaluate(() => window.Arena3D.ammo), 4);
+  await page.evaluate(() => document.exitPointerLock());
+  await page.waitForFunction(() => !window.Arena3D.isLocked);
+  await page.click('#arenaModeSeg [data-mode="calibrate"]');
+  await page.waitForFunction(() => !window.Arena3D.previewDirty);
+  assert.equal(await stage.locator("#arenaEnterBtn").isVisible(), true);
+  assert.equal(await page.textContent("#hudWeapon"), "AK-47");
+}
+
 async function checkUI(browser) {
   const page = await browser.newPage({ viewport: { width: 1360, height: 900 } });
   page.setDefaultTimeout(10000);
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
-  page.on("console", (msg) => { if (msg.type() === "error") console.error(msg.text()); });
+  page.on("console", (msg) => { if (msg.type() === "error") console.error(msg.text(), msg.location().url); });
+  page.on("requestfailed", (request) => {
+    const reason = request.failure()?.errorText;
+    if (reason === "net::ERR_ABORTED") return; // 刷新时可能取消上一页的状态轮询。
+    const path = new URL(request.url()).pathname;
+    if (path.startsWith("/static/")) errors.push(path + " " + reason);
+    console.error(request.method(), path, reason);
+  });
   const view = (name) => page.click(`[data-view="view-${name}"]`);
   const ready = () => page.waitForSelector("#cs2SaveProfileBtn:enabled", { state: "attached" });
   const screenshot = async (name) => {
@@ -20,6 +96,7 @@ async function checkUI(browser) {
   await page.goto(base);
   await ready();
   await screenshot("arena");
+  await checkArena(page, screenshot);
   await page.click('[data-sdpi="1600"]');
   await ready();
   assert.equal(await page.inputValue("#arenaHwDpiInput"), "800");

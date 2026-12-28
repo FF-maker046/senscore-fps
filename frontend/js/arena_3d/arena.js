@@ -2,7 +2,9 @@
 
 import * as THREE from "../../vendor/three.module.min.js";
 import { TacticalAudio } from "./audio.js";
-import { buildRangeScene, createHumanTarget, createWeaponViewModel } from "./models.js";
+import { buildRangeScene, createHumanTarget, createWeaponViewModel, EYE_HEIGHT } from "./models.js";
+import { buildViewScene } from "./finishes.js";
+import { ShotEffects } from "./effects.js";
 import {
   CS2_VFOV_AWP_1X,
   CS2_VFOV_AWP_2X,
@@ -19,7 +21,6 @@ import {
 
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
-const MAX_BULLET_HOLES = 150;
 const SIM_DPI_PRESETS = [400, 800, 1600, 3200];
 
 export class Arena3DController {
@@ -29,6 +30,7 @@ export class Arena3DController {
     this.isLocked = false;
     this.rafId = null;
     this.lastFrameTs = 0;
+    this.previewDirty = true;
 
     // 读取用户保存的硬件基准 DPI
     let savedHwDpi = 800;
@@ -78,6 +80,9 @@ export class Arena3DController {
     this.viewKickYaw = 0;
     this.weaponRecoilZ = 0;
     this.weaponRecoilPitch = 0;
+    this.inspectStartTs = null;
+    this.inspecting = false;
+    this.previewTarget = null;
     this.flashTimer = 0;
     this.hitmarkerTimer = 0;
     this.hitmarkerHead = false;
@@ -101,14 +106,15 @@ export class Arena3DController {
     // Three.js 对象
     this.scene = null;
     this.camera = null;
+    this.previewCamera = null;
+    this.viewCamera = null;
+    this.viewScene = null;
     this.renderer = null;
     this.rangeEnv = null;
     this.weaponGroup = null;
     this.weaponModels = {};
     this.targets = [];
-    this.bulletHoles = [];
-    this.tracers = [];
-    this.sparks = [];
+    this.effects = null;
     this.raycaster = new THREE.Raycaster();
     this.resizeObserver = null;
 
@@ -149,6 +155,7 @@ export class Arena3DController {
           <p class="page-subtitle">离线模拟训练 · 先核对硬件 DPI，再用三轮扫射测试灵敏度</p>
         </div>
         <div class="header-actions">
+          <button class="btn btn-ghost" id="arenaInspectBtn">检视枪模 (I)</button>
           <button class="btn btn-ghost" id="arenaClearBtn">清孔 / 重置统计</button>
           <button class="btn btn-ghost" id="arenaMuteBtn">🔊 音效开</button>
           <button class="btn btn-amber" id="arenaFullscreenBtn">⛶ 全屏靶场</button>
@@ -223,23 +230,18 @@ export class Arena3DController {
 
           <!-- 底部快捷键提示条 -->
           <div class="arena-hud-bottom">
-            <span><kbd>左键</kbd> 扫射定敏</span>
-            <span><kbd>E</kbd> 采纳推荐值</span>
-            <span><kbd>V</kbd> 切换模拟DPI</span>
-            <span><kbd>右键</kbd> AWP开镜</span>
-            <span><kbd>1-4</kbd> 切枪</span>
-            <span><kbd>R</kbd> 换弹清孔</span>
-            <span><kbd>G</kbd> 压枪引导</span>
-            <span><kbd>[</kbd> / <kbd>]</kbd> 微调灵敏度</span>
-            <span><kbd>ESC</kbd> 释放鼠标</span>
+            <span><kbd>R</kbd> 换弹</span>
+            <span><kbd>I</kbd> 检视</span>
+            <span><kbd>Esc</kbd> 释放鼠标</span>
           </div>
 
-          <!-- 未锁定提示遮罩 -->
+          <!-- 预览时保留中心视野，点画面或按钮均可进入训练。 -->
           <div class="arena-lock-overlay" id="arenaLockOverlay">
             <div class="lock-card">
               <div class="lock-title" id="arenaLockTitle"></div>
-              <div class="lock-sub"><span id="arenaLockTip"></span><br/>按 <kbd>Esc</kbd> 释放鼠标，查看下方复盘</div>
-              <button class="btn btn-amber btn-lg" id="arenaEnterBtn">开始压枪定敏</button>
+              <button class="btn btn-amber btn-sm" id="arenaEnterBtn">开始压枪定敏</button>
+              <div class="lock-sub" id="arenaLockTip"></div>
+              <button class="arena-preview-target hidden" id="arenaTargetBtn" aria-pressed="false">近看人形靶</button>
             </div>
           </div>
         </div>
@@ -312,6 +314,13 @@ export class Arena3DController {
               <button class="btn btn-sm btn-ghost" id="arenaGuideBtn">压枪引导圈 (G)</button>
               <button class="btn btn-sm btn-ghost" id="arenaFollowBtn">准星随弹道 (F)</button>
             </div>
+            <details class="arena-controls">
+              <summary>靶场快捷键</summary>
+              <div>左键开火 · 右键切换 AWP 倍率</div>
+              <div>1–4 切枪 · I 检视 · R 换弹清孔</div>
+              <div>V 切换模拟 DPI · [ ] 微调灵敏度</div>
+              <div>E 采纳建议 · M 静音 · Esc 释放鼠标</div>
+            </details>
           </div>
         </div>
 
@@ -369,23 +378,24 @@ export class Arena3DController {
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(CS2_VFOV_HIP, w / h, 0.05, 100);
     this.camera.rotation.order = "YXZ";
-    this.camera.position.set(0, 1.62, 0);
+    this.camera.layers.enable(1);
+    this.camera.position.set(0, EYE_HEIGHT, 0);
     this.scene.add(this.camera);
+    this.previewCamera = new THREE.PerspectiveCamera(36, w / h, 0.05, 100);
 
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: "high-performance" });
+    canvas.addEventListener("webglcontextrestored", () => { this.previewDirty = true; });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(w, h, false);
-    this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.autoClear = false;
+    this.renderer.info.autoReset = false;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
 
     this.rangeEnv = buildRangeScene(this.scene);
+    this.effects = new ShotEffects(this.scene, this.rangeEnv);
 
-    // 挂载第一人称武器组
-    this.weaponGroup = new THREE.Group();
-    this.weaponGroup.position.set(0.24, -0.22, -0.34);
-    this.camera.add(this.weaponGroup);
+    Object.assign(this, buildViewScene(this.camera));
 
     for (const wid of WEAPON_ORDER) {
       const m = createWeaponViewModel(wid);
@@ -396,7 +406,7 @@ export class Arena3DController {
 
     // 预建 3 个 3D 战术人形靶
     for (let i = 0; i < 3; i++) {
-      const t = createHumanTarget(i, 100);
+      const t = createHumanTarget(i, 100, this.rangeEnv.contactShadow);
       this.targets.push(t);
       this.scene.add(t.group);
     }
@@ -413,11 +423,19 @@ export class Arena3DController {
     const h = Math.max(240, stage.clientHeight || 520);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.viewCamera.aspect = w / h;
+    this.viewCamera.updateProjectionMatrix();
+    this.previewCamera.aspect = w / h;
+    this.previewCamera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
+    this.previewDirty = true;
   }
 
   _bindUIEvents() {
     document.getElementById("arenaEnterBtn").addEventListener("click", () => this.requestLock());
+    document.getElementById("arenaTargetBtn").addEventListener("click", () => {
+      this._previewHuman(!this.previewTarget);
+    });
     document.getElementById("arenaCanvas").addEventListener("click", () => {
       if (!this.isLocked) this.requestLock();
     });
@@ -438,7 +456,10 @@ export class Arena3DController {
       const btn = e.target.closest("[data-d]");
       if (!btn) return;
       this.wallDist = Number(btn.dataset.d);
+      this._previewHuman(false);
       this.rangeEnv.sprayWallGroup.position.z = -this.wallDist;
+      this.rangeEnv.sprayWallGroup.updateMatrixWorld(true);
+      if (this.mode === "spray") this.targets[0].reset(3.2, -this.wallDist + 0.5, 100);
       this._clearBulletHoles();
       document.querySelectorAll("#arenaDistSeg .seg-btn").forEach((b) => {
         b.classList.toggle("active", Number(b.dataset.d) === this.wallDist);
@@ -446,6 +467,7 @@ export class Arena3DController {
     });
 
     document.getElementById("arenaClearBtn").addEventListener("click", () => this._resetStats());
+    document.getElementById("arenaInspectBtn").addEventListener("click", () => this._inspectWeapon());
     document.getElementById("arenaMuteBtn").addEventListener("click", () => this.toggleMute());
     document.getElementById("arenaFullscreenBtn").addEventListener("click", () => this._toggleFullscreen());
 
@@ -541,6 +563,7 @@ export class Arena3DController {
     document.addEventListener("pointerlockchange", () => {
       const canvas = document.getElementById("arenaCanvas");
       this.isLocked = document.pointerLockElement === canvas;
+      this.previewDirty = true;
       const overlay = document.getElementById("arenaLockOverlay");
       if (overlay) overlay.classList.toggle("hidden", this.isLocked);
       if (!this.isLocked) {
@@ -598,6 +621,8 @@ export class Arena3DController {
       else if (e.code === "Digit2") this.switchWeapon("m4a4");
       else if (e.code === "Digit3") this.switchWeapon("m4a1s");
       else if (e.code === "Digit4") this.switchWeapon("awp");
+      else if (e.code === "KeyI" && !e.repeat) this._inspectWeapon();
+      else if (e.code === "Escape" && this.previewTarget) this._previewHuman(false);
       else if (e.code === "KeyR") { this._finalizeBurstIfReady(); this._reload(); this._clearBulletHoles(); }
       else if (e.code === "KeyE") this._acceptRecommendedSens();
       else if (e.code === "KeyV") this._cycleSimDpi();
@@ -612,6 +637,8 @@ export class Arena3DController {
   async requestLock() {
     const canvas = document.getElementById("arenaCanvas");
     if (!canvas) return;
+    this._previewHuman(false);
+    this.inspectStartTs = null;
     this.audio.unlock();
     try {
       await canvas.requestPointerLock({ unadjustedMovement: true });
@@ -645,6 +672,7 @@ export class Arena3DController {
   _cycleScope() {
     const w = WEAPONS[this.weaponId];
     if (!w.hasScope) return;
+    this.inspectStartTs = null;
     this.scopeLevel = (this.scopeLevel + 1) % 3;
     this.audio.playScope();
     this._applyCameraFov();
@@ -652,6 +680,7 @@ export class Arena3DController {
 
   _applyCameraFov() {
     if (!this.camera) return;
+    this.previewDirty = true;
     const isScoped = this.scopeLevel > 0 && WEAPONS[this.weaponId].hasScope;
     this.camera.fov = this.scopeLevel === 1 ? CS2_VFOV_AWP_1X : this.scopeLevel === 2 ? CS2_VFOV_AWP_2X : CS2_VFOV_HIP;
     this.camera.updateProjectionMatrix();
@@ -663,11 +692,14 @@ export class Arena3DController {
 
   switchWeapon(wid) {
     if (!WEAPONS[wid]) return;
+    this._previewHuman(false);
     if (this.mode === "calibrate" && wid === "awp") {
       this._applyMode("awp_flick");
       return;
     }
     const changed = wid !== this.weaponId;
+    this.inspectStartTs = null;
+    this.weaponRecoilZ = this.weaponRecoilPitch = this.flashTimer = 0;
     clearTimeout(this.autoReloadTimer);
     this.weaponId = wid;
     this.scopeLevel = 0;
@@ -690,13 +722,16 @@ export class Arena3DController {
   }
 
   _applyMode(mode, notify = true) {
+    this._previewHuman(false);
+    document.getElementById("arenaTargetBtn").classList.toggle("hidden", mode === "calibrate");
+    this.inspectStartTs = null;
     this.modeRevision++;
     clearTimeout(this.autoReloadTimer);
     this.mode = mode;
     const [title, tip, action] = {
-      calibrate: ["三轮压枪定敏", "按习惯下拉扫射 8～15 发，松开左键后按 E 采纳建议。", "开始定敏"],
+      calibrate: ["三轮压枪定敏", "下拉扫射 8～15 发，松开后按 E 采纳建议。", "开始定敏"],
       spray: ["自由压枪墙", "选择靶距，按 G 查看压枪引导，按 R 换弹清孔。", "开始压枪"],
-      flick: ["人形靶拉枪", "在目标之间快速转移准星，击杀 3 个目标后查看诊断。", "开始拉枪"],
+      flick: ["人形靶拉枪", "在靶间转移准星，击倒 3 个靶后查看诊断。", "开始拉枪"],
       tracking: ["移动跟枪", "持续追踪移动目标，尽量让准星保持在头部。", "开始跟枪"],
       awp_flick: ["AWP 开镜甩狙", "用右键切换倍率，瞄准目标后按左键射击。", "开始甩狙"],
     }[mode];
@@ -751,6 +786,7 @@ export class Arena3DController {
       this._spawnAwpTargets();
     }
 
+    this.rangeEnv.sprayWallGroup.updateMatrixWorld(true);
     if (notify) window.SensAPI.toast(`已切换至：${document.querySelector(`#arenaModeSeg [data-mode="${mode}"]`)?.textContent || mode}`, "ok");
     this._updateHud();
   }
@@ -811,9 +847,11 @@ export class Arena3DController {
   }
 
   _reload() {
+    this._previewHuman(false);
     const w = WEAPONS[this.weaponId];
     if (this.reloading) return;
     this.reloading = true;
+    this.inspectStartTs = null;
     this.firing = false;
     this.scopeLevel = 0;
     this._applyCameraFov();
@@ -884,6 +922,8 @@ export class Arena3DController {
     this.sprayIndex = 0;
     this.recoilYawDeg = 0;
     this.recoilPitchDeg = 0;
+    this.viewKickPitch = this.viewKickYaw = 0;
+    this.weaponRecoilZ = this.weaponRecoilPitch = this.flashTimer = 0;
     this.sensBannerTimer = 0;
     document.getElementById("arenaSensToast")?.classList.add("hidden");
     this._drawScatterCanvas();
@@ -1010,12 +1050,8 @@ export class Arena3DController {
   }
 
   _clearBulletHoles() {
-    for (const h of this.bulletHoles) {
-      h.parent?.remove(h);
-      h.geometry?.dispose();
-      h.material?.dispose();
-    }
-    this.bulletHoles = [];
+    this.effects?.clear();
+    this.previewDirty = true;
   }
 
   _tryFire() {
@@ -1029,6 +1065,10 @@ export class Arena3DController {
     }
 
     this.lastShotTs = now;
+    if (this.inspectStartTs !== null) {
+      this.inspectStartTs = null;
+      this._poseWeapon(now);
+    }
     this.ammo -= 1;
     this.flickStats.totalShots += 1;
 
@@ -1102,19 +1142,14 @@ export class Arena3DController {
     }
 
     const hits = this.raycaster.intersectObjects(candidates, false);
-    const muzzleWorld = new THREE.Vector3();
-    const wm = this.weaponModels[this.weaponId];
-    if (wm) wm.muzzleAnchor.getWorldPosition(muzzleWorld);
-    else muzzleWorld.copy(this.camera.position);
-
     let endPt = this.camera.position.clone().addScaledVector(shotDir, 45);
     if (hits.length > 0) {
       const hit = hits[0];
       endPt = hit.point.clone();
 
       if (hit.object.userData && hit.object.userData.isSprayWall) {
-        this._placeBulletHole(hit.point, hit.face.normal, hit.object);
-        this._spawnSparks(hit.point, hit.face.normal, 0xfbbf24);
+        this.effects.mark(hit.point, w.hasScope ? 0.14 : 0.08);
+        this.effects.impact(hit.point, hit.face.normal, 0xfbbf24);
         this._updateDiagnosisUI();
       } else if (hit.object.userData && hit.object.userData.hitbox) {
         const { targetId, hitbox } = hit.object.userData;
@@ -1123,12 +1158,12 @@ export class Arena3DController {
           const isHead = hitbox === "head";
           const dmg = w.damage[hitbox] || 30;
           target.setHp(target.hp - dmg);
-          target.flash(isHead);
+          target.flash(hitbox);
           this.flickStats.totalHits += 1;
           if (isHead) this.flickStats.headshots += 1;
           this.audio.playHit(isHead);
           this._triggerHitmarker(isHead);
-          this._spawnSparks(hit.point, shotDir.clone().negate(), isHead ? 0xf43f5e : 0x38bdf8);
+          this.effects.impact(hit.point, shotDir.clone().negate(), isHead ? 0xf43f5e : 0x38bdf8);
           this._spawnDmgPopup(hit.point, isHead ? `HEAD ${dmg}` : `${dmg}`, isHead);
 
           if (target.hp <= 0) {
@@ -1140,8 +1175,10 @@ export class Arena3DController {
             }
             this._updateDiagnosisUI();
             const modeRevision = this.modeRevision;
+            const spawnTime = target.spawnTime;
             setTimeout(() => {
-              if (this.modeRevision !== modeRevision || target.alive) return;
+              if (this.modeRevision !== modeRevision || target.alive || target.spawnTime !== spawnTime) return;
+              this.previewDirty = true;
               if (this.mode === "spray" && target.id === 0) target.reset(3.2, -this.wallDist + 0.5, 100);
               else if (this.mode === "flick" || this.mode === "awp_flick" || this.mode === "tracking") this._respawnSingleTarget(target);
             }, this.mode === "tracking" ? 300 : 120);
@@ -1150,58 +1187,12 @@ export class Arena3DController {
       }
     }
 
-    this._spawnTracer(muzzleWorld, endPt);
+    this.effects?.trace(endPt);
     if (this.ammo === 0) {
       this._finalizeBurstIfReady();
       this.autoReloadTimer = setTimeout(() => this._reload(), 120);
     }
     this._updateHud();
-  }
-
-  _placeBulletHole(worldPoint, normal, wallObj) {
-    const size = this.weaponId === "awp" ? 0.14 : 0.08;
-    const mat = new THREE.MeshBasicMaterial({
-      map: this.rangeEnv.bulletHoleTex,
-      transparent: true,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -2,
-    });
-    const hole = new THREE.Mesh(new THREE.PlaneGeometry(size, size), mat);
-    hole.position.copy(worldPoint).addScaledVector(normal, 0.006);
-    hole.rotation.z = Math.random() * Math.PI * 2;
-    this.scene.add(hole);
-    this.bulletHoles.push(hole);
-    if (this.bulletHoles.length > MAX_BULLET_HOLES) {
-      const old = this.bulletHoles.shift();
-      old.parent?.remove(old);
-      old.geometry?.dispose();
-      old.material?.dispose();
-    }
-  }
-
-  _spawnTracer(start, end) {
-    const geo = new THREE.BufferGeometry().setFromPoints([start, end]);
-    const mat = new THREE.LineBasicMaterial({ color: 0xfde68a, transparent: true, opacity: 0.72 });
-    const line = new THREE.Line(geo, mat);
-    this.scene.add(line);
-    this.tracers.push({ line, life: 0.06 });
-  }
-
-  _spawnSparks(point, normal, colorHex) {
-    for (let i = 0; i < 6; i++) {
-      const m = new THREE.Mesh(
-        new THREE.BoxGeometry(0.025, 0.025, 0.025),
-        new THREE.MeshBasicMaterial({ color: colorHex, transparent: true, opacity: 1 })
-      );
-      m.position.copy(point);
-      const vel = normal.clone().multiplyScalar(2.2 + Math.random() * 2.5);
-      vel.x += (Math.random() - 0.5) * 3.0;
-      vel.y += Math.random() * 2.5;
-      vel.z += (Math.random() - 0.5) * 3.0;
-      this.scene.add(m);
-      this.sparks.push({ mesh: m, vel, life: 0.22 + Math.random() * 0.14 });
-    }
   }
 
   _triggerHitmarker(isHead) {
@@ -1541,12 +1532,86 @@ export class Arena3DController {
     }
   }
 
+  // 近看只切换渲染用的相机，不移动人形靶，也不修改训练相机的视角与倍率。
+  _previewHuman(enable) {
+    if (!enable && !this.previewTarget) return;
+    if (enable && (this.isLocked || this.reloading || this.mode === "calibrate")) return;
+    const target = this.targets[1]?.alive ? this.targets[1] : this.targets.find((t) => t.alive);
+    this.previewTarget = enable && target ? target : null;
+    if (this.previewTarget) {
+      this.inspectStartTs = null;
+      const at = (x, y, z) => target.group.localToWorld(new THREE.Vector3(x, y, z));
+      this.previewCamera.position.copy(at(1.4, 1.32, 3.64));
+      this.previewCamera.lookAt(at(-0.25, 0.99, 0.08));
+    }
+    this.previewDirty = true;
+    const button = document.getElementById("arenaTargetBtn");
+    const active = Boolean(this.previewTarget);
+    button.textContent = active ? "返回全景" : "近看人形靶";
+    button.setAttribute("aria-pressed", String(active));
+    document.getElementById("arenaStage").classList.toggle("previewing-target", active);
+  }
+
+  _inspectWeapon() {
+    if (this.reloading || this.firing) return;
+    this._previewHuman(false);
+    if (this.scopeLevel) {
+      this.scopeLevel = 0;
+      this._applyCameraFov();
+    }
+    this.inspectStartTs = this.inspectStartTs === null ? performance.now() : null;
+  }
+
+  // 仅修改近景姿态，不改变准星、真实相机、弹道或采样坐标。
+  _poseWeapon(ts) {
+    const model = this.weaponModels[this.weaponId];
+    const duration = 3200;
+    const elapsed = this.inspectStartTs === null ? duration : ts - this.inspectStartTs;
+    if (elapsed >= duration) this.inspectStartTs = null;
+    const inspecting = this.inspectStartTs !== null;
+    if (this.inspecting !== inspecting) {
+      this.inspecting = inspecting;
+      document.getElementById("arenaStage")?.classList.toggle("inspecting", inspecting);
+    }
+    if (!model || !this.weaponGroup.visible) return;
+    const { smoothstep } = THREE.MathUtils;
+    const inspect = smoothstep(elapsed, 0, 480) * smoothstep(duration - elapsed, 0, 460);
+    const progress = this.reloading ? 1 - (this.reloadEndTs - ts) / WEAPONS[this.weaponId].reloadMs : 0;
+    const reload = smoothstep(progress, 0, 0.25) * smoothstep(1 - progress, 0, 0.27);
+    const drop = smoothstep(progress, 0.25, 0.48) * smoothstep(1 - progress, 0.27, 0.48);
+    const narrow = Math.max(0, 1.55 - this.viewCamera.aspect);
+    this.weaponGroup.position.set(
+      0.253 - 0.09 * narrow - 0.12 * inspect,
+      -0.224 + 0.165 * inspect - 0.027 * reload - (this.weaponId === "awp" ? 0.041 : 0.009) * (1 - inspect),
+      -0.335 + this.weaponRecoilZ * 0.6 - (0.343 + narrow * 0.48) * inspect - 0.06 * reload
+    );
+    this.weaponGroup.rotation.set(
+      0.042 + this.weaponRecoilPitch * 0.76 - 0.15 * reload,
+      0.135 + 1.11 * inspect + 0.23 * reload,
+      -0.03 + inspect * (0.37 * Math.sin(elapsed * 0.0026) - 0.1) - 0.62 * reload,
+      "YXZ"
+    );
+    model.magazine.position.set(-45 * drop, -325 * drop, -15 * drop);
+    model.magazine.rotation.z = -0.17 * drop;
+    model.poseArms(reload, model.magazine);
+    model.muzzleFlash.visible = this.flashTimer > 0;
+    if (model.muzzleFlash.visible) {
+      model.flashMat.opacity = this.flashTimer / 0.045;
+      model.flashMat.rotation += 1.7;
+    }
+  }
+
   _loop(ts) {
     this.rafId = null;
     if (!this.isActiveView) return;
     this.rafId = requestAnimationFrame((t) => this._loop(t));
-    // 浏览参数时画面有遮罩，不需要持续满帧渲染。
-    if (!this.isLocked && ts - this.lastFrameTs < 100 && ts !== this.lastFrameTs) return;
+    // 预览静止时保留上一帧，只有跟枪、受击和提示倒计时需要继续低频更新。
+    if (!this.isLocked && !this.reloading && this.inspectStartTs === null && !this.inspecting && !this.previewDirty) {
+      const animating = (this.mode === "tracking" && !this.previewTarget) || this.sensBannerTimer > 0 || this.hitmarkerTimer > 0 ||
+        (this.lastShotTs > 0 && ts - this.lastShotTs < 1200);
+      if (!animating || ts - this.lastFrameTs < 100) return;
+    }
+    this.previewDirty = false;
 
     const dt = Math.min(0.05, Math.max(0.001, (ts - this.lastFrameTs) / 1000));
     this.lastFrameTs = ts;
@@ -1591,63 +1656,27 @@ export class Arena3DController {
     // 武器后座动画
     this.weaponRecoilZ *= Math.exp(-16 * dt);
     this.weaponRecoilPitch *= Math.exp(-14 * dt);
-    const sway = this.reloading ? -0.35 : 0;
-    this.weaponGroup.position.set(0.24, -0.22 + sway * 0.25, -0.34 + this.weaponRecoilZ);
-    this.weaponGroup.rotation.set(this.weaponRecoilPitch + sway, 0, 0);
-
-    // 枪口火焰衰减
-    if (this.flashTimer > 0) {
-      this.flashTimer = Math.max(0, this.flashTimer - dt);
-      const wm = this.weaponModels[this.weaponId];
-      if (wm) {
-        wm.flashMat.opacity = this.flashTimer > 0 ? 0.92 : 0;
-        wm.muzzleFlash.rotation.z += 1.7;
-      }
-    }
+    this._poseWeapon(ts);
+    // 先显示当帧的闪光，避免低帧率下整次闪光都被时间步长抵消。
+    this.flashTimer = Math.max(0, this.flashTimer - dt);
 
     // 移动跟枪模式：3D 人形靶按 CS2 速度急停左右晃动
-    if (this.mode === "tracking") {
+    if (this.mode === "tracking" && !this.previewTarget) {
       const t0 = this.targets[0];
       if (t0 && t0.alive) {
-        t0.strafePhase += dt;
         if (Math.random() < dt * 0.9) t0.strafeDir *= -1;
         let nx = t0.group.position.x + t0.strafeDir * t0.strafeSpeed * dt;
         if (nx < t0.minX) { nx = t0.minX; t0.strafeDir = 1; }
         if (nx > t0.maxX) { nx = t0.maxX; t0.strafeDir = -1; }
-        t0.group.position.x = nx;
+        t0.moveTo(nx, t0.baseZ);
       }
     }
 
     // 目标受击闪红恢复
     for (const t of this.targets) t.updateFlash(dt);
 
-    // 曳光线与火花更新
-    for (let i = this.tracers.length - 1; i >= 0; i--) {
-      const tr = this.tracers[i];
-      tr.life -= dt;
-      if (tr.life <= 0) {
-        this.scene.remove(tr.line);
-        tr.line.geometry.dispose();
-        tr.line.material.dispose();
-        this.tracers.splice(i, 1);
-      } else {
-        tr.line.material.opacity = tr.life / 0.06;
-      }
-    }
-    for (let i = this.sparks.length - 1; i >= 0; i--) {
-      const sp = this.sparks[i];
-      sp.life -= dt;
-      if (sp.life <= 0) {
-        this.scene.remove(sp.mesh);
-        sp.mesh.geometry.dispose();
-        sp.mesh.material.dispose();
-        this.sparks.splice(i, 1);
-      } else {
-        sp.vel.y -= 9.8 * dt;
-        sp.mesh.position.addScaledVector(sp.vel, dt);
-        sp.mesh.material.opacity = Math.min(1, sp.life * 4);
-      }
-    }
+    const muzzle = this.weaponGroup.visible ? this.weaponModels[this.weaponId].muzzleAnchor : null;
+    this.effects.update(dt, this.camera, muzzle);
 
     // Hitmarker 与调敏提示衰减
     if (this.hitmarkerTimer > 0) {
@@ -1684,7 +1713,13 @@ export class Arena3DController {
       }
     }
 
-    this.renderer.render(this.scene, this.camera);
+    this.renderer.info.reset();
+    this.renderer.clear();
+    this.renderer.render(this.scene, this.previewTarget ? this.previewCamera : this.camera);
+    if (!this.previewTarget && this.weaponGroup.visible) {
+      this.renderer.clearDepth();
+      this.renderer.render(this.viewScene, this.viewCamera);
+    }
   }
 
   onViewActive(active) {

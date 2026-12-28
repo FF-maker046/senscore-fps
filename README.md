@@ -2,7 +2,17 @@
 
 Windows 本地运行的 FPS 灵敏度调节与标定工具。可以在 3D 靶场试手感，在 CS2 工作台精调参数，再将同一转身距离或视场手感换算给其他游戏。
 
-## v1.1 使用指南
+![SensCore 训练靶场实机画面](docs/range.jpg)
+
+## v1.2 靶场预览
+
+- **检视枪模**　用 `1` 到 `4` 切换 AK-47、M4A4、M4A1-S 和 AWP，按 `I` 从侧面查看枪身、护木与瞄具。再按一次 `I` 或开火就会结束检视。
+- **近看人形靶**　在自由压枪、拉枪、跟枪或甩狙模式下，开始训练前点击左下角的「近看人形靶」。按 `Esc` 返回全景，或直接开始训练。近景相机不改变训练靶距和灵敏度。
+- **查看命中反馈**　头部、胸部、腹部和四肢分别判定受击。底座、血条和肢体间的空隙不计分。纸靶中心与初始准星对齐，切换 10、15、25 米时侧靶同步移动。
+
+模型和纹理由程序在本地生成，无需下载外部素材。靶场保留最近 150 个弹孔，按 `R` 换弹并清孔。
+
+## 使用指南
 
 1. **核对硬件 DPI**。首次打开靶场时按鼠标驱动填写，未设置时默认 800。按 `V` 循环切换模拟 DPI，硬件基准保持不变。模拟只改变位移换算，不能增加传感器采样精度。
 2. **完成三轮定敏**。每轮下拉扫射 8～15 发后松开，出现建议时按 `E` 采纳。前三轮有效样本确定最终建议，之后可继续练习或重测。切枪、切模式或手动改动 DPI、灵敏度、`m_yaw` 会清空旧统计。靶场使用模拟弹道，建议回到游戏内复核。
@@ -73,10 +83,10 @@ py -3.12 -m pip install -r requirements.txt
 
 ```powershell
 py -3.12 -m unittest discover -s tests -v
-node --test tests/test_arena_physics.mjs tests/test_arena_controller.mjs
+node --test tests/test_arena_physics.mjs tests/test_arena_controller.mjs tests/test_arena_models.mjs
 ```
 
-如需验证 Edge 中的档位保存、试用、刷新恢复和换算互换流程，在已安装 Edge 的机器上运行可选交互测试。
+在已安装 Edge 的机器上可额外测试枪模检视、人形靶近看、靶距、开镜射击、档位保存、刷新恢复和换算互换。
 
 ```powershell
 npm install --prefix .runtime --no-save --no-package-lock playwright

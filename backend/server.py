@@ -54,7 +54,7 @@ async def lifespan(_: FastAPI):
             raw_input_monitor.shutdown()
 
 
-app = FastAPI(title="SensCore API", version="1.1.0", lifespan=lifespan)
+app = FastAPI(title="SensCore API", version="1.2.0", lifespan=lifespan)
 
 LAST_REQUEST_TS = time.time()
 

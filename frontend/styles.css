@@ -920,7 +920,7 @@ table.data-table {
   gap: 8px;
   flex-wrap: wrap;
   pointer-events: none;
-  z-index: 6;
+  z-index: 9;
 }
 
 .hud-pill {
@@ -937,15 +937,30 @@ table.data-table {
   position: absolute;
   bottom: 10px;
   left: 12px;
-  right: 12px;
   display: flex;
-  justify-content: center;
-  gap: 10px;
+  gap: 5px;
   flex-wrap: wrap;
   pointer-events: none;
-  z-index: 6;
+  z-index: 9;
   font-size: 11px;
   color: rgba(226, 232, 240, 0.85);
+}
+
+.arena-stage:has(.arena-lock-overlay:not(.hidden)) .arena-hud-bottom,
+.arena-stage.previewing-target :is(.crosshair, .awp-scope, .recoil-guide, .arena-hud-top, .lock-sub),
+.arena-stage.inspecting :is(.arena-lock-overlay, .arena-hud-bottom, .crosshair, .recoil-guide) {
+  display: none;
+}
+
+.arena-controls {
+  margin-top: 10px;
+  line-height: 1.9;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.arena-controls summary {
+  cursor: pointer;
+  color: var(--text-dim);
 }
 
 .arena-hud-bottom span {
@@ -1057,7 +1072,8 @@ table.data-table {
   inset: 0;
   pointer-events: none;
   z-index: 8;
-  background: radial-gradient(circle at center, transparent 0%, transparent 33%, rgba(0, 0, 0, 0.96) 34.5%, #000 100%);
+  background: radial-gradient(circle closest-side, transparent 62%, rgba(7, 15, 26, 0.12) 85%,
+    rgba(7, 15, 26, 0.36) 89%, #05090f 90%, #26323c 90.6%, #06090e 91%, #020407 95%);
 }
 .awp-scope .scope-vline {
   position: absolute;
@@ -1114,36 +1130,60 @@ table.data-table {
   to { opacity: 0; transform: translate(-50%, -180%) scale(0.95); }
 }
 
-/* 进入锁定遮罩 */
+/* 左下角的训练入口避开纸靶和枪模。 */
 .arena-lock-overlay {
   position: absolute;
-  inset: 0;
-  display: grid;
-  place-items: center;
-  background: rgba(7, 11, 18, 0.32);
-  backdrop-filter: blur(1px);
+  left: 14px;
+  bottom: 14px;
+  width: clamp(214px, 41%, 306px);
+  max-width: calc(100% - 28px);
   z-index: 12;
 }
 .lock-card {
-  text-align: center;
-  background: rgba(15, 23, 42, 0.9);
-  border: 1px solid rgba(245, 158, 11, 0.45);
-  border-radius: var(--radius);
-  padding: 24px 28px;
-  max-width: calc(100% - 30px);
-  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.55);
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 7px;
+  background: rgba(9, 19, 31, 0.87);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(216, 235, 253, 0.25);
+  border-radius: 12px;
+  padding: 12px 14px;
+  box-shadow: 0 6px 21px rgba(0, 0, 0, 0.22);
+}
+#arenaEnterBtn {
+  white-space: nowrap;
 }
 .lock-title {
-  font-size: 20px;
+  font-size: 15px;
   font-weight: 800;
   color: #fff;
-  margin-bottom: 8px;
 }
 .lock-sub {
-  font-size: 13px;
-  color: var(--text-muted);
-  line-height: 1.65;
-  margin-bottom: 16px;
+  grid-column: 1 / -1;
+  font-size: 12px;
+  color: #c4d3e1;
+  line-height: 1.6;
+}
+.arena-preview-target {
+  grid-column: 1 / -1;
+  justify-self: start;
+  color: #82dfff;
+  background: transparent;
+  border: 0;
+  font-size: 12px;
+  padding: 2px 0;
+  cursor: pointer;
+}
+.arena-preview-target::before {
+  content: "＋";
+  margin-right: 4px;
+}
+.arena-preview-target[aria-pressed="true"]::before {
+  content: "←";
+}
+.arena-preview-target:hover {
+  color: #fff;
 }
 
 .arena-side .card {
