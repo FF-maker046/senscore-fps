@@ -48,6 +48,13 @@ async function checkArena(page, screenshot) {
 
   await page.keyboard.press("Digit3");
   assert.equal(await page.textContent("#hudWeapon"), "M4A1-S");
+  await page.keyboard.press("Digit5");
+  assert.equal(await page.textContent("#hudWeapon"), "USP-S");
+  await page.keyboard.press("Digit6");
+  assert.equal(await page.textContent("#hudWeapon"), "Desert Eagle");
+  await page.click("#arenaTheaterBtn");
+  assert.equal(await page.evaluate(() => document.getElementById("arenaMainGrid").classList.contains("theater")), true);
+  await page.click("#arenaTheaterBtn");
   await page.click('#arenaModeSeg [data-mode="awp_flick"]');
   assert.equal(await page.textContent("#hudWeapon"), "AWP");
   await page.click("#arenaTargetBtn");
@@ -149,6 +156,9 @@ async function checkUI(browser) {
   await view("profiles");
   await page.waitForSelector(".profile-item.amber");
   assert.match(await page.textContent(".profile-item.amber"), /烟雾测试/);
+  await page.fill("#profSearchInput", "Deadlock");
+  assert.match(await page.textContent("#profMatrixBody"), /Deadlock/);
+  await page.fill("#profSearchInput", "");
   await screenshot("profiles");
   await page.click('[data-try-prof="cs2-balanced"]');
   await ready();

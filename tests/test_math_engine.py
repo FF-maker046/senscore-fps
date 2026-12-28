@@ -213,6 +213,32 @@ class TestMathEngine(unittest.TestCase):
             self.assertEqual(SIZEOF_RAWINPUTHEADER, 24)
             self.assertEqual(SIZEOF_RAWMOUSE, 24)
 
+    def test_expanded_games_and_pubg_roundtrip(self) -> None:
+        # Deadlock = CS2 / 2, THE FINALS = CS2 * 22
+        dl = convert_sensitivity(BUILTIN_GAMES["cs2"], BUILTIN_GAMES["deadlock"], 1.0, 800, 800)
+        self.assertAlmostEqual(dl["target_metrics"]["sensitivity"], 0.5, places=6)
+        tf = convert_sensitivity(BUILTIN_GAMES["cs2"], BUILTIN_GAMES["the_finals"], 1.0, 800, 800)
+        self.assertAlmostEqual(tf["target_metrics"]["sensitivity"], 22.0, places=6)
+        mr = convert_sensitivity(BUILTIN_GAMES["cs2"], BUILTIN_GAMES["marvel_rivals"], 1.0, 800, 800)
+        self.assertAlmostEqual(mr["target_metrics"]["sensitivity"], 0.022 / 0.0175, places=5)
+        # PUBG FPP 指数滑块双向无损换算
+        fwd = convert_sensitivity(
+            BUILTIN_GAMES["cs2"], BUILTIN_GAMES["pubg"], 1.0, 800, 800, target_fov=103.0
+        )
+        self.assertGreater(fwd["target_metrics"]["sensitivity"], 20.0)
+        back = convert_sensitivity(
+            BUILTIN_GAMES["pubg"], BUILTIN_GAMES["cs2"],
+            fwd["target_metrics"]["sensitivity"], 800, 800, source_fov=103.0,
+        )
+        self.assertAlmostEqual(back["target_metrics"]["sensitivity"], 1.0, places=6)
+
+    def test_windows_mouse_env_inspector(self) -> None:
+        from backend.raw_input import inspect_windows_mouse_env
+        info = inspect_windows_mouse_env()
+        self.assertIn("healthy", info)
+        self.assertIn("ep_precision_enabled", info)
+        self.assertIn("pointer_speed", info)
+
 
 if __name__ == "__main__":
     unittest.main()

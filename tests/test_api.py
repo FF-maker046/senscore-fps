@@ -252,6 +252,37 @@ class TestAPI(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("games", sys_st)
         self.assertIn("raw_input", sys_st)
+        self.assertIn("mouse_env", sys_st)
+
+    def test_v3_edit_game_challenges_and_backup(self) -> None:
+        _, created = self._req(
+            "POST", "/api/games/custom", {"name": "待编辑游戏", "yaw": 0.025, "processes": ["a.exe"]}
+        )
+        gid = created["game"]["id"]
+        try:
+            code, updated = self._req(
+                "PUT", f"/api/games/custom/{gid}",
+                {"name": "已编辑游戏", "yaw": 0.03, "default_fov": 110, "processes": ["b.exe"]},
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(updated["game"]["name"], "已编辑游戏")
+            self.assertAlmostEqual(updated["game"]["yaw"], 0.03)
+
+            code, chl = self._req("POST", "/api/arena/challenges", {
+                "score": 1450, "kills": 12, "accuracy_pct": 66.7, "headshot_pct": 58.3,
+                "on_target_pct": 75.0, "avg_ttk_ms": 510, "dpi": 800, "sensitivity": 1.0, "cm_360": 51.95,
+            })
+            self.assertEqual(code, 200)
+            self.assertEqual(chl["records"][0]["score"], 1450)
+
+            code, bundle = self._req("GET", "/api/backup/export")
+            self.assertEqual(code, 200)
+            self.assertEqual(bundle["schema"], "senscore-backup-v1")
+            code, imp = self._req("POST", "/api/backup/import", {"bundle": bundle, "merge": True})
+            self.assertEqual(code, 200)
+            self.assertGreaterEqual(imp["challenges_count"], 1)
+        finally:
+            self._req("DELETE", f"/api/games/custom/{gid}")
 
 
 if __name__ == "__main__":

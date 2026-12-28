@@ -100,6 +100,13 @@ export class TacticalAudio {
       // 拉栓机械咔嚓声
       this._tone({ startFreq: 520, endFreq: 280, duration: 0.045, type: "square", gain: 0.04, delay: 0.42 });
       this._tone({ startFreq: 360, endFreq: 620, duration: 0.05, type: "square", gain: 0.04, delay: 0.55 });
+    } else if (weaponId === "usps") {
+      this._tone({ startFreq: 290, endFreq: 115, duration: 0.045, type: "sine", gain: 0.11 });
+      this._noiseBurst({ duration: 0.048, freq: 2700, q: 1.7, gain: 0.10 });
+    } else if (weaponId === "deagle") {
+      this._tone({ startFreq: 155, endFreq: 38, duration: 0.18, type: "sawtooth", gain: 0.24 });
+      this._noiseBurst({ duration: 0.16, freq: 1250, q: 0.55, gain: 0.30 });
+      this._noiseBurst({ duration: 0.06, freq: 3200, q: 1.1, type: "highpass", gain: 0.14 });
     }
   }
 

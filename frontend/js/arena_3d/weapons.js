@@ -26,6 +26,7 @@ export const WEAPONS = {
     suppressed: false,
     inaccuracyDeg: 0.14,
     hipInaccuracyDeg: 0.14,
+    moveInaccuracyDeg: 2.5,
     viewpunchRatio: 0.48,
     recoveryRate: 8.5,
     damage: { head: 143, chest: 36, stomach: 45, limb: 27 },
@@ -75,6 +76,7 @@ export const WEAPONS = {
     suppressed: false,
     inaccuracyDeg: 0.11,
     hipInaccuracyDeg: 0.11,
+    moveInaccuracyDeg: 2.1,
     viewpunchRatio: 0.45,
     recoveryRate: 9.2,
     damage: { head: 131, chest: 33, stomach: 41, limb: 24 },
@@ -124,6 +126,7 @@ export const WEAPONS = {
     suppressed: true,
     inaccuracyDeg: 0.08,
     hipInaccuracyDeg: 0.08,
+    moveInaccuracyDeg: 1.9,
     viewpunchRatio: 0.42,
     recoveryRate: 10.0,
     damage: { head: 135, chest: 38, stomach: 47, limb: 28 },
@@ -164,6 +167,7 @@ export const WEAPONS = {
     scopeLevels: [40.0, 10.0],
     inaccuracyDeg: 0.02,
     hipInaccuracyDeg: 2.8,
+    moveInaccuracyDeg: 4.5,
     viewpunchRatio: 0.85,
     recoveryRate: 5.5,
     damage: { head: 459, chest: 115, stomach: 143, limb: 85 },
@@ -175,9 +179,68 @@ export const WEAPONS = {
       [0.0, 0.0],
     ],
   },
+  usps: {
+    id: "usps",
+    name: "USP-S",
+    slot: 5,
+    rpm: 352,
+    fireIntervalMs: 170,
+    magSize: 12,
+    reloadMs: 1350,
+    auto: false,
+    hasScope: false,
+    suppressed: true,
+    inaccuracyDeg: 0.05,
+    hipInaccuracyDeg: 0.05,
+    moveInaccuracyDeg: 1.5,
+    viewpunchRatio: 0.34,
+    recoveryRate: 11.5,
+    damage: { head: 140, chest: 35, stomach: 43, limb: 26 },
+    pattern: [
+      [0.0, 0.0],
+      [0.04, 0.42],
+      [0.08, 0.90],
+      [-0.05, 1.35],
+      [0.07, 1.72],
+      [-0.09, 2.02],
+      [0.10, 2.25],
+      [-0.06, 2.40],
+      [0.06, 2.50],
+      [-0.08, 2.56],
+      [0.05, 2.60],
+      [-0.04, 2.62],
+    ],
+  },
+  deagle: {
+    id: "deagle",
+    name: "Desert Eagle",
+    slot: 6,
+    rpm: 267,
+    fireIntervalMs: 225,
+    magSize: 7,
+    reloadMs: 1650,
+    auto: false,
+    hasScope: false,
+    suppressed: false,
+    inaccuracyDeg: 0.07,
+    hipInaccuracyDeg: 0.07,
+    moveInaccuracyDeg: 3.4,
+    viewpunchRatio: 0.72,
+    recoveryRate: 6.2,
+    damage: { head: 231, chest: 58, stomach: 72, limb: 43 },
+    pattern: [
+      [0.0, 0.0],
+      [0.12, 1.65],
+      [-0.18, 3.15],
+      [0.24, 4.30],
+      [-0.22, 5.10],
+      [0.28, 5.65],
+      [-0.16, 5.95],
+    ],
+  },
 };
 
-export const WEAPON_ORDER = ["ak47", "m4a4", "m4a1s", "awp"];
+export const WEAPON_ORDER = ["ak47", "m4a4", "m4a1s", "awp", "usps", "deagle"];
 
 /**
  * 严格按 CS2 鼠标灵敏度公式计算单帧视角角度增量（度）
@@ -283,7 +346,11 @@ export function getRecoilOffsetAtShot(weaponId, shotIndex) {
 export function diagnoseSensitivity({ spraySamples = [], flickStats = {}, currentSens = 1.0 }) {
   const sens = Number(currentSens) > 0 ? Number(currentSens) : 1.0;
   const nSpray = spraySamples.length;
-  const nFlick = (flickStats.overshoots || 0) + (flickStats.undershoots || 0);
+  const hasOnTarget = typeof flickStats.onTarget === "number";
+  const nOvershoot = flickStats.overshoots || 0;
+  const nUndershoot = flickStats.undershoots || 0;
+  const nOnTarget = hasOnTarget ? flickStats.onTarget : 0;
+  const nFlick = hasOnTarget ? nOvershoot + nUndershoot + nOnTarget : nOvershoot + nUndershoot;
 
   // 计算压枪指标
   let meanPitchErr = 0;
@@ -308,8 +375,9 @@ export function diagnoseSensitivity({ spraySamples = [], flickStats = {}, curren
     sprayScore = Math.max(0, Math.min(100, Math.round(100 - meanRadiusDeg * 20)));
   }
 
-  const overshootRate = nFlick > 0 ? (flickStats.overshoots || 0) / nFlick : 0;
-  const undershootRate = nFlick > 0 ? (flickStats.undershoots || 0) / nFlick : 0;
+  const overshootRate = nFlick > 0 ? nOvershoot / nFlick : 0;
+  const undershootRate = nFlick > 0 ? nUndershoot / nFlick : 0;
+  const onTargetRate = nFlick > 0 ? nOnTarget / nFlick : 0;
 
   if (nSpray < 5 && nFlick < 3) {
     return {
@@ -323,6 +391,7 @@ export function diagnoseSensitivity({ spraySamples = [], flickStats = {}, curren
       sprayScore,
       overshootRate,
       undershootRate,
+      onTargetRate,
       summary: "样本采集中",
       detail: "请先在 3D 靶场压完至少 5 发弹道或击杀 3 个拉枪目标，系统将自动诊断你的灵敏度是否合适。",
     };
@@ -333,16 +402,17 @@ export function diagnoseSensitivity({ spraySamples = [], flickStats = {}, curren
   let summary = "当前灵敏度手感非常均衡";
   let detail = "";
 
-  // 压枪明显压过头 (+pitch 代表偏高，-pitch 代表压过头偏低) 或拉枪频繁过冲 -> 下调
-  const tooFastByFlick = nFlick >= 3 && overshootRate >= 0.55;
-  const tooSlowByFlick = nFlick >= 3 && undershootRate >= 0.55;
+  // 区分有无 onTarget 统计的合理判定阈值
+  const flickThresh = hasOnTarget ? 0.42 : 0.55;
+  const tooFastByFlick = nFlick >= 3 && overshootRate >= flickThresh && overshootRate > undershootRate;
+  const tooSlowByFlick = nFlick >= 3 && undershootRate >= flickThresh && undershootRate > overshootRate;
   const tooFastBySpray = nSpray >= 5 && meanPitchErr < -0.65;
   const tooSlowBySpray = nSpray >= 5 && meanPitchErr > 0.65;
 
   if (tooFastByFlick || tooFastBySpray) {
     direction = "lower";
     const strength = Math.max(
-      tooFastByFlick ? (overshootRate - 0.45) * 0.22 : 0,
+      tooFastByFlick ? (overshootRate - 0.3) * 0.22 : 0,
       tooFastBySpray ? Math.min(0.12, Math.abs(meanPitchErr) * 0.04) : 0
     );
     deltaPct = -Math.max(4, Math.min(12, Math.round(strength * 100) || 6));
@@ -354,7 +424,7 @@ export function diagnoseSensitivity({ spraySamples = [], flickStats = {}, curren
   } else if (tooSlowByFlick || tooSlowBySpray) {
     direction = "higher";
     const strength = Math.max(
-      tooSlowByFlick ? (undershootRate - 0.45) * 0.22 : 0,
+      tooSlowByFlick ? (undershootRate - 0.3) * 0.22 : 0,
       tooSlowBySpray ? Math.min(0.12, Math.abs(meanPitchErr) * 0.04) : 0
     );
     deltaPct = Math.max(4, Math.min(12, Math.round(strength * 100) || 6));
@@ -367,6 +437,8 @@ export function diagnoseSensitivity({ spraySamples = [], flickStats = {}, curren
     detail =
       nSpray >= 5
         ? `当前平均弹着散布半径 ${meanRadiusDeg.toFixed(2)}°（纵向均值 ${meanPitchErr >= 0 ? "+" : ""}${meanPitchErr.toFixed(2)}°），控枪非常稳定！`
+        : hasOnTarget
+        ? `一次精准到位率 ${Math.round(onTargetRate * 100)}%（过冲 ${Math.round(overshootRate * 100)}% / 欠冲 ${Math.round(undershootRate * 100)}%），正处于黄金舒适区。`
         : `拉枪过冲 ${Math.round(overshootRate * 100)}% / 欠冲 ${Math.round(undershootRate * 100)}%，正处于舒适黄金区。`;
   }
 
@@ -382,6 +454,7 @@ export function diagnoseSensitivity({ spraySamples = [], flickStats = {}, curren
     sprayScore,
     overshootRate,
     undershootRate,
+    onTargetRate,
     summary,
     detail,
   };
@@ -609,5 +682,128 @@ export function summarizeCalibrationRounds(rounds = []) {
     improvementScore,
     verdict,
     rankedRounds: scored,
+  };
+}
+
+/**
+ * 基于拉枪命中前最近 450ms 的视角轨迹，科学区分：
+ * - "micro"     : 起始就在目标附近（< 1.2°），微调而非拉枪
+ * - "overshoot" : 先越过靶心 (> 0.45°) 再折返拉回
+ * - "undershoot": 在距靶心 > 1.3° 处显著减速停顿后再二次补拉
+ * - "on_target" : 一次平滑精准拉到目标
+ */
+export function classifyFlickTrajectory(samples = [], targetYawDeg = 0, targetPitchDeg = 0) {
+  if (!Array.isArray(samples) || samples.length < 3) return "on_target";
+
+  const errs = samples.map((s) => ({
+    ts: Number(s.ts || 0),
+    dy: Number(s.yawDeg || 0) - targetYawDeg,
+    dp: Number(s.pitchDeg || 0) - targetPitchDeg,
+  }));
+  const startDist = Math.hypot(errs[0].dy, errs[0].dp);
+  if (startDist < 1.2) return "micro";
+
+  // 1) 过冲检测：相对初始接近方向越过零点且最大越过量 > 0.45°
+  const initSign = errs[0].dy >= 0 ? 1 : -1;
+  let maxPastYaw = 0;
+  for (const e of errs) {
+    if (e.dy * initSign < 0) {
+      maxPastYaw = Math.max(maxPastYaw, Math.abs(e.dy));
+    }
+  }
+  if (maxPastYaw > 0.45) return "overshoot";
+
+  // 2) 欠冲二次补拉检测：角速度先达峰值，随后在距靶心 > 1.3° 处跌破峰值 22% 再加速
+  const speeds = [];
+  for (let i = 1; i < errs.length; i++) {
+    const dt = Math.max(0.004, (errs[i].ts - errs[i - 1].ts) / 1000);
+    const dMove = Math.hypot(errs[i].dy - errs[i - 1].dy, errs[i].dp - errs[i - 1].dp);
+    const dist = Math.hypot(errs[i].dy, errs[i].dp);
+    speeds.push({ v: dMove / dt, dist });
+  }
+  if (speeds.length >= 3) {
+    let peak = 0;
+    let peakIdx = 0;
+    for (let i = 0; i < speeds.length; i++) {
+      if (speeds[i].v > peak) {
+        peak = speeds[i].v;
+        peakIdx = i;
+      }
+    }
+    if (peak > 12) {
+      let dippedFar = false;
+      for (let i = peakIdx + 1; i < speeds.length; i++) {
+        if (!dippedFar && speeds[i].dist > 1.3 && speeds[i].v < peak * 0.22) {
+          dippedFar = true;
+        } else if (dippedFar && speeds[i].v > peak * 0.35) {
+          return "undershoot";
+        }
+      }
+    }
+  }
+
+  return "on_target";
+}
+
+export const PLAYER_MAX_SPEED = 5.2;
+export const PLAYER_STOP_THRESHOLD = PLAYER_MAX_SPEED * 0.34;
+
+/**
+ * 复刻 CS2 地面走位加速、松键摩擦与反向急停（Counter-Strafing）物理
+ */
+export function stepPlayerMovement(state, input, dt) {
+  const safeDt = Math.max(0, Math.min(0.05, Number(dt) || 0));
+  const fwd = (input?.forward ? 1 : 0) - (input?.back ? 1 : 0);
+  const str = (input?.right ? 1 : 0) - (input?.left ? 1 : 0);
+
+  if (fwd === 0 && str === 0 && Math.abs(state.vx) < 1e-4 && Math.abs(state.vz) < 1e-4) {
+    state.vx = 0;
+    state.vz = 0;
+    return { speed: 0, isAccurateStop: true, isCounterStrafing: false };
+  }
+
+  // 根据当前水平朝向把 WASD 转成世界方向向量
+  const yawRad = ((Number(state.yawDeg) || 0) * Math.PI) / 180;
+  const sinY = Math.sin(yawRad);
+  const cosY = Math.cos(yawRad);
+  let wishX = str * cosY - fwd * sinY;
+  let wishZ = -fwd * cosY - str * sinY;
+  const wishLen = Math.hypot(wishX, wishZ);
+  if (wishLen > 0) {
+    wishX /= wishLen;
+    wishZ /= wishLen;
+  }
+
+  const prevSpeed = Math.hypot(state.vx, state.vz);
+  const dot = wishLen > 0 ? wishX * state.vx + wishZ * state.vz : 0;
+  const isCounterStrafing = wishLen > 0 && prevSpeed > 0.6 && dot < -0.25;
+
+  if (wishLen === 0) {
+    // 松键自然摩擦减速
+    const drop = 22.0 * safeDt;
+    const newSpeed = Math.max(0, prevSpeed - drop);
+    const scale = prevSpeed > 0 ? newSpeed / prevSpeed : 0;
+    state.vx *= scale;
+    state.vz *= scale;
+  } else {
+    // 反向急停拥有极高的主动制动力
+    const accel = isCounterStrafing ? 68.0 : 34.0;
+    state.vx += wishX * accel * safeDt;
+    state.vz += wishZ * accel * safeDt;
+    const curSpeed = Math.hypot(state.vx, state.vz);
+    if (curSpeed > PLAYER_MAX_SPEED) {
+      const s = PLAYER_MAX_SPEED / curSpeed;
+      state.vx *= s;
+      state.vz *= s;
+    }
+  }
+
+  state.x = _clamp(state.x + state.vx * safeDt, -5.2, 5.2);
+  state.z = _clamp(state.z + state.vz * safeDt, -3.2, 2.2);
+  const speed = Math.hypot(state.vx, state.vz);
+  return {
+    speed,
+    isAccurateStop: speed <= PLAYER_STOP_THRESHOLD,
+    isCounterStrafing,
   };
 }

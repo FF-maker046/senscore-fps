@@ -26,7 +26,7 @@ from backend.math_engine import (
     psa_compute_round,
     psa_next_base,
 )
-from backend.raw_input import raw_input_monitor
+from backend.raw_input import inspect_windows_mouse_env, raw_input_monitor
 from backend.storage import LocalStore, StateError
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -54,7 +54,7 @@ async def lifespan(_: FastAPI):
             raw_input_monitor.shutdown()
 
 
-app = FastAPI(title="SensCore API", version="1.2.0", lifespan=lifespan)
+app = FastAPI(title="SensCore API", version="3.0.0", lifespan=lifespan)
 
 LAST_REQUEST_TS = time.time()
 
@@ -181,6 +181,25 @@ class ProfileCreateRequest(BaseModel):
     note: str = ""
 
 
+class ChallengeRecordRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+    score: int = Field(..., ge=0)
+    kills: int = Field(0, ge=0)
+    accuracy_pct: float = Field(0.0, ge=0, le=100)
+    headshot_pct: float = Field(0.0, ge=0, le=100)
+    on_target_pct: float = Field(0.0, ge=0, le=100)
+    avg_ttk_ms: float = Field(0.0, ge=0)
+    dpi: float = Field(..., gt=0)
+    sensitivity: float = Field(..., gt=0)
+    cm_360: float = Field(..., gt=0)
+    weapon_id: str = "ak47"
+
+
+class BackupImportRequest(BaseModel):
+    bundle: Dict[str, Any]
+    merge: bool = True
+
+
 class SettingsUpdateRequest(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
     dpi: Optional[float] = Field(None, gt=0)
@@ -210,6 +229,14 @@ def api_games() -> Dict[str, Any]:
 @app.post("/api/games/custom")
 def api_add_custom_game(req: CustomGameCreateRequest) -> Dict[str, Any]:
     item = store.add_custom_game(req.model_dump())
+    return {"ok": True, "game": item}
+
+
+@app.put("/api/games/custom/{game_id}")
+def api_update_custom_game(game_id: str, req: CustomGameCreateRequest) -> Dict[str, Any]:
+    item = store.update_custom_game(game_id, req.model_dump())
+    if not item:
+        raise HTTPException(status_code=404, detail="未找到该自定义游戏")
     return {"ok": True, "game": item}
 
 
@@ -419,8 +446,34 @@ def api_system_status(dpi: float = Query(800.0, gt=0)) -> Dict[str, Any]:
     return {
         "games": games_status,
         "raw_input": raw_input_monitor.get_snapshot(dpi=dpi),
+        "mouse_env": inspect_windows_mouse_env(),
         "settings": store.get_settings(),
     }
+
+
+@app.get("/api/backup/export")
+def api_export_backup() -> Dict[str, Any]:
+    return store.export_bundle()
+
+
+@app.post("/api/backup/import")
+def api_import_backup(req: BackupImportRequest) -> Dict[str, Any]:
+    try:
+        summary = store.import_bundle(req.bundle, merge=req.merge)
+        return {"ok": True, **summary}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/arena/challenges")
+def api_list_challenges() -> Dict[str, Any]:
+    return {"records": store.list_challenges()}
+
+
+@app.post("/api/arena/challenges")
+def api_record_challenge(req: ChallengeRecordRequest) -> Dict[str, Any]:
+    item = store.record_challenge(req.model_dump())
+    return {"ok": True, "record": item, "records": store.list_challenges()}
 
 
 @app.get("/api/profiles")

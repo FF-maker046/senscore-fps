@@ -6,9 +6,24 @@ window.CalibratorView = (function () {
     rawResult: null,
     manualResult: null,
     dpiResult: null,
+    dpiSamples: [],
+    mouseEnv: null,
     pollTimer: null,
     latestRaw: null,
   };
+
+  function renderMouseEnvBanner() {
+    const el = document.getElementById("calMouseEnvBanner");
+    if (!el || !state.mouseEnv) return;
+    const env = state.mouseEnv;
+    el.className = `notice mb-12 ${env.healthy ? "emerald" : "amber"}`;
+    el.innerHTML = `<strong>Windows 鼠标环境体检：</strong>${SensAPI.esc(env.advice)}`;
+  }
+
+  function updateMouseEnv(env) {
+    state.mouseEnv = env;
+    renderMouseEnvBanner();
+  }
 
   function render() {
     const root = document.getElementById("view-calibrator");
@@ -25,8 +40,10 @@ window.CalibratorView = (function () {
         </div>
       </div>
 
+      <div id="calMouseEnvBanner" class="notice mb-12">正在读取 Windows 指针速度与系统加速状态...</div>
       <div id="calPanelBody"></div>
     `;
+    renderMouseEnvBanner();
 
     document.getElementById("calTabSeg").addEventListener("click", (e) => {
       const btn = e.target.closest("[data-tab]");
@@ -234,13 +251,21 @@ window.CalibratorView = (function () {
             <input class="input mono" id="dpiDistance" type="number" step="0.5" value="10" />
           </div>
         </div>
-        <button class="btn btn-emerald btn-lg" id="dpiCalcBtn">计算真实有效 DPI</button>
+        <div class="row-inline">
+          <button class="btn btn-emerald btn-lg" id="dpiCalcBtn">计算并记入本轮样本</button>
+          <button class="btn btn-ghost" id="dpiClearSamplesBtn">清空多测样本</button>
+        </div>
         <div id="dpiResultBox"></div>
       </div>
     `;
     document.getElementById("dpiStartBtn").addEventListener("click", () => SensAPI.post("/api/raw-input/start").then(updateRawReadout));
     document.getElementById("dpiStopBtn").addEventListener("click", () => SensAPI.post("/api/raw-input/stop").then(updateRawReadout));
     document.getElementById("dpiResetBtn").addEventListener("click", () => SensAPI.post("/api/raw-input/reset").then(updateRawReadout));
+    document.getElementById("dpiClearSamplesBtn").addEventListener("click", () => {
+      state.dpiSamples = [];
+      renderDpiMultiResult();
+      SensAPI.toast("已清空 DPI 测量样本", "ok");
+    });
     document.getElementById("dpiCalcBtn").addEventListener("click", async () => {
       const snap = state.latestRaw || { net_dx: 0, net_dy: 0 };
       try {
@@ -250,31 +275,69 @@ window.CalibratorView = (function () {
           net_dx: snap.net_dx,
           net_dy: snap.net_dy,
         });
+        const straightErr = Math.abs(snap.net_dx) > 0 ? Math.abs(snap.net_dy / snap.net_dx) * 100 : 0;
         state.dpiResult = res;
-        document.getElementById("dpiResultBox").innerHTML = `
-          <div class="convert-result-box mt-12">
-            <div>
-              <div class="kpi-label" style="color:#6ee7b7">实测真实有效 DPI</div>
-              <div class="convert-target-num mono">${Math.round(res.true_dpi)}</div>
-              <div class="kpi-sub mono" style="color:#e2e8f0;margin-top:8px">
-                标称 ${res.nominal_dpi} · 偏差 ${res.deviation_pct > 0 ? "+" : ""}${res.deviation_pct}% · 测量计数 ${res.measured_counts}
-              </div>
-            </div>
-            <button class="btn btn-emerald btn-lg" id="dpiSyncGlobalBtn">同步至工作台和靶场硬件 DPI</button>
-          </div>
-        `;
-        document.getElementById("dpiSyncGlobalBtn").addEventListener("click", () => {
-          const rounded = Math.round(res.true_dpi);
-          if (rounded <= 0) return SensAPI.toast("测量值过小，请重新测量", "err");
-          window.Arena3D?.setHardwareDpi(rounded);
-          window.CS2Studio.applySettings({ dpi: rounded });
-          SensAPI.toast(`已更新硬件 DPI 和当前工作台参数为 ${rounded}，默认档位未变`, "ok");
-        });
+        state.dpiSamples.push({ ...res, straightErr: Number(straightErr.toFixed(1)) });
+        renderDpiMultiResult();
       } catch (err) {
         SensAPI.toast(err.message, "err");
       }
     });
+    renderDpiMultiResult();
     startPolling();
+  }
+
+  function renderDpiMultiResult() {
+    const box = document.getElementById("dpiResultBox");
+    if (!box) return;
+    if (state.dpiSamples.length === 0) {
+      box.innerHTML = "";
+      return;
+    }
+    const vals = state.dpiSamples.map((s) => s.true_dpi);
+    const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
+    const variance = vals.reduce((a, b) => a + (b - avg) ** 2, 0) / vals.length;
+    const std = Math.sqrt(variance);
+    const last = state.dpiSamples[state.dpiSamples.length - 1];
+    const devPct = ((avg - last.nominal_dpi) / last.nominal_dpi) * 100;
+    const rowsHtml = state.dpiSamples
+      .map(
+        (s, i) => `
+      <tr>
+        <td class="mono">#${i + 1}</td>
+        <td class="mono">${Math.round(s.true_dpi)}</td>
+        <td class="mono">${s.measured_counts}</td>
+        <td class="mono">${s.deviation_pct > 0 ? "+" : ""}${s.deviation_pct}%</td>
+        <td class="mono">${s.straightErr > 8 ? '<span class="badge badge-amber">略歪 ' + s.straightErr + '%</span>' : '<span class="badge badge-emerald">直线良好</span>'}</td>
+      </tr>`
+      )
+      .join("");
+
+    box.innerHTML = `
+      <div class="convert-result-box mt-12">
+        <div>
+          <div class="kpi-label" style="color:#6ee7b7">${state.dpiSamples.length > 1 ? `${state.dpiSamples.length} 次平均真实有效 DPI` : "实测真实有效 DPI"}</div>
+          <div class="convert-target-num mono">${Math.round(avg)}</div>
+          <div class="kpi-sub mono" style="color:#e2e8f0;margin-top:8px">
+            标称 ${last.nominal_dpi} · 偏差 ${devPct > 0 ? "+" : ""}${devPct.toFixed(2)}% ${state.dpiSamples.length > 1 ? `· 波动 ±${std.toFixed(1)}` : ""}
+          </div>
+        </div>
+        <button class="btn btn-emerald btn-lg" id="dpiSyncGlobalBtn">同步至工作台和靶场硬件 DPI</button>
+      </div>
+      <div class="table-wrap mt-12">
+        <table class="data-table">
+          <thead><tr><th>轮次</th><th>实测 DPI</th><th>计数</th><th>偏差</th><th>直线度</th></tr></thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+    `;
+    document.getElementById("dpiSyncGlobalBtn").addEventListener("click", () => {
+      const rounded = Math.round(avg);
+      if (rounded <= 0) return SensAPI.toast("测量值过小，请重新测量", "err");
+      window.Arena3D?.setHardwareDpi(rounded);
+      window.CS2Studio.applySettings({ dpi: rounded });
+      SensAPI.toast(`已更新硬件 DPI 和当前工作台参数为 ${rounded}，默认档位未变`, "ok");
+    });
   }
 
   function renderSaveGameBox(boxId, res) {
@@ -383,5 +446,5 @@ window.CalibratorView = (function () {
     else stopPolling();
   }
 
-  return { init: render, render, onViewActive };
+  return { init: render, render, onViewActive, updateMouseEnv };
 })();

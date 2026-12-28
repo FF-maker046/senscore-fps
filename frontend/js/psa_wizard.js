@@ -98,6 +98,7 @@ window.PSAWizard = (function () {
           </div>
           <div class="row-inline">
             <button class="btn btn-ghost" id="psaCopyFinalBtn">复制命令</button>
+            <button class="btn btn-emerald" id="psaSaveFinalBtn">保存至手感库</button>
             <button class="btn btn-amber btn-lg" id="psaApplyToCs2Btn">一键应用到 CS2 工作台</button>
           </div>
         </div>
@@ -114,6 +115,24 @@ window.PSAWizard = (function () {
       document.getElementById("psaRestartBtn").addEventListener("click", resetWizard);
       document.getElementById("psaCopyFinalBtn").addEventListener("click", () => {
         SensAPI.copyText(`sensitivity ${state.finished.final_sens.toFixed(4)}`, " PSA 推荐命令");
+      });
+      document.getElementById("psaSaveFinalBtn").addEventListener("click", async () => {
+        try {
+          await SensAPI.post("/api/profiles", {
+            name: `PSA 7轮推荐 (${state.dpi}×${state.finished.final_sens.toFixed(3)})`,
+            game_id: "cs2",
+            dpi: state.dpi,
+            sensitivity: state.finished.final_sens,
+            m_yaw: state.m_yaw,
+            cm_360: state.finished.final_cm_360,
+            edpi: state.finished.final_edpi,
+            note: "由 PSA 7 轮二分逼近收敛生成",
+          });
+          SensAPI.toast("已保存至个人手感库", "ok");
+          window.ProfilesView?.reload();
+        } catch (err) {
+          SensAPI.toast(err.message, "err");
+        }
       });
       document.getElementById("psaApplyToCs2Btn").addEventListener("click", () => {
         window.CS2Studio.applySettings({
@@ -136,6 +155,7 @@ window.PSAWizard = (function () {
           <p class="page-subtitle">当前基准：<span class="mono">${r.base.sensitivity.toFixed(4)}</span>（eDPI ${r.base.edpi} / ${r.base.cm_360} cm/360°）</p>
         </div>
         <div class="header-actions">
+          <button class="btn btn-amber" id="psaArenaTrialBtn">🎯 进入 3D 靶场 AB 盲测本轮 (Q秒切)</button>
           <button class="btn btn-ghost" id="psaUndoBtn" ${state.snapshots.length === 0 ? "disabled" : ""}>撤销上一轮</button>
           <button class="btn btn-ghost" id="psaRestartBtn">重置</button>
         </div>
@@ -179,6 +199,21 @@ window.PSAWizard = (function () {
     `;
 
     renderChart();
+    document.getElementById("psaArenaTrialBtn").addEventListener("click", () => {
+      if (!window.Arena3D || !window.Arena3D.startPsaTrial) {
+        SensAPI.toast("3D 靶场尚未就绪", "err");
+        return;
+      }
+      window.Arena3D.startPsaTrial({
+        roundNumber: r.round_number,
+        totalRounds: r.total_rounds,
+        low: r.low,
+        high: r.high,
+        dpi: state.dpi,
+        mYaw: state.m_yaw,
+        onChoose: (choice) => step(choice),
+      });
+    });
     document.getElementById("psaCopyLowBtn").addEventListener("click", () => SensAPI.copyText(r.low.console_cmd, "低敏命令"));
     document.getElementById("psaCopyHighBtn").addEventListener("click", () => SensAPI.copyText(r.high.console_cmd, "高敏命令"));
     document.getElementById("psaPickLowBtn").addEventListener("click", () => step("low"));
@@ -270,9 +305,11 @@ window.PSAWizard = (function () {
         state.round = res.round;
       }
       render();
+      return res;
     } catch (err) {
       state.snapshots.pop();
       SensAPI.toast(err.message, "err");
+      return null;
     }
   }
 

@@ -68,6 +68,18 @@
 
     <!-- 右侧主工作区 -->
     <main class="main-area">
+      <!-- 全局实时基准状态与 Windows 鼠标体检顶栏 -->
+      <header class="global-topbar" id="globalTopBar">
+        <div class="topbar-group">
+          <span class="topbar-label">当前基准</span>
+          <span class="topbar-pill mono" id="globalBaselinePill">800 DPI × 1.0000 · eDPI 800 · 51.95 cm/360°</span>
+          <button class="btn btn-xs btn-ghost" id="globalCopyCmdBtn">复制 CS2 命令</button>
+        </div>
+        <div class="topbar-group">
+          <span class="badge badge-emerald" id="mouseEnvBadge" title="正在检测 Windows 指针速度与鼠标加速...">鼠标体检中...</span>
+        </div>
+      </header>
+
       <!-- 0. 3D 实景压枪与调敏靶场（默认首页） -->
       <section class="view active" id="view-arena"></section>
 

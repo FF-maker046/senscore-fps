@@ -50,6 +50,7 @@ def _default_state() -> Dict[str, Any]:
         "custom_games": [],
         "psa_sessions": [],
         "calibration_history": [],
+        "challenge_records": [],
     }
 
 
@@ -85,7 +86,7 @@ class LocalStore:
         if not isinstance(data, dict) or not isinstance(data.get("settings"), dict):
             raise ValueError("个人设置格式不正确")
         defaults = _default_state()
-        for key in ("profiles", "custom_games", "psa_sessions", "calibration_history"):
+        for key in ("profiles", "custom_games", "psa_sessions", "calibration_history", "challenge_records"):
             items = data.setdefault(key, defaults[key])
             if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
                 raise ValueError(f"{key} 格式不正确")
@@ -265,6 +266,37 @@ class LocalStore:
             self._atomic_write(state)
             return item
 
+    def update_custom_game(self, game_id: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            state = self._load()
+            for item in state["custom_games"]:
+                if item["id"] == game_id:
+                    raw_procs = payload.get("processes")
+                    if raw_procs is not None:
+                        if isinstance(raw_procs, str):
+                            procs = [p.strip() for p in raw_procs.replace(";", ",").split(",") if p.strip()]
+                        else:
+                            procs = [str(p).strip() for p in raw_procs if str(p).strip()]
+                        item["processes"] = procs
+                    if payload.get("name") is not None:
+                        name = str(payload["name"]).strip()
+                        if name:
+                            item["name"] = name
+                            item["short_name"] = str(payload.get("short_name") or name).strip()[:14]
+                    if payload.get("category") is not None:
+                        item["category"] = str(payload["category"]).strip() or "自定义游戏"
+                    if payload.get("yaw") is not None:
+                        item["yaw"] = float(payload["yaw"])
+                    if payload.get("fov_type") is not None:
+                        item["fov_type"] = str(payload["fov_type"])
+                    if payload.get("default_fov") is not None:
+                        item["default_fov"] = float(payload["default_fov"])
+                    if payload.get("note") is not None:
+                        item["note"] = str(payload["note"]).strip()
+                    self._atomic_write(state)
+                    return item
+            return None
+
     def delete_custom_game(self, game_id: str) -> bool:
         with self._lock:
             state = self._load()
@@ -296,3 +328,94 @@ class LocalStore:
             state["calibration_history"] = state["calibration_history"][:20]
             self._atomic_write(state)
             return item
+
+    def list_challenges(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return list(self._load()["challenge_records"])
+
+    def record_challenge(self, entry: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            state = self._load()
+            item = {
+                "id": f"chl-{uuid.uuid4().hex[:8]}",
+                "score": int(entry["score"]),
+                "kills": int(entry.get("kills", 0)),
+                "accuracy_pct": round(float(entry.get("accuracy_pct", 0.0)), 1),
+                "headshot_pct": round(float(entry.get("headshot_pct", 0.0)), 1),
+                "on_target_pct": round(float(entry.get("on_target_pct", 0.0)), 1),
+                "avg_ttk_ms": round(float(entry.get("avg_ttk_ms", 0.0)), 0),
+                "dpi": float(entry["dpi"]),
+                "sensitivity": float(entry["sensitivity"]),
+                "cm_360": round(float(entry["cm_360"]), 2),
+                "weapon_id": str(entry.get("weapon_id", "ak47")),
+                "created_at": int(time.time()),
+            }
+            records = state["challenge_records"] + [item]
+            records.sort(key=lambda r: (r.get("score", 0), r.get("headshot_pct", 0)), reverse=True)
+            state["challenge_records"] = records[:30]
+            self._atomic_write(state)
+            return item
+
+    def export_bundle(self) -> Dict[str, Any]:
+        with self._lock:
+            state = self._load()
+            return {
+                "schema": "senscore-backup-v1",
+                "exported_at": int(time.time()),
+                "settings": state["settings"],
+                "profiles": state["profiles"],
+                "custom_games": state["custom_games"],
+                "challenge_records": state["challenge_records"],
+            }
+
+    def import_bundle(self, bundle: Dict[str, Any], merge: bool = True) -> Dict[str, Any]:
+        if not isinstance(bundle, dict):
+            raise ValueError("备份文件格式不正确")
+        with self._lock:
+            current = self._load()
+            candidate = {
+                "settings": bundle.get("settings") if isinstance(bundle.get("settings"), dict) else dict(current["settings"]),
+                "profiles": bundle.get("profiles") if isinstance(bundle.get("profiles"), list) else [],
+                "custom_games": bundle.get("custom_games") if isinstance(bundle.get("custom_games"), list) else [],
+                "psa_sessions": current.get("psa_sessions", []),
+                "calibration_history": current.get("calibration_history", []),
+                "challenge_records": bundle.get("challenge_records") if isinstance(bundle.get("challenge_records"), list) else [],
+            }
+            if merge:
+                def _merge_list(existing: List[Dict[str, Any]], incoming: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+                    seen_ids = {str(x.get("id")) for x in existing}
+                    out = list(existing)
+                    for item in incoming:
+                        if not isinstance(item, dict):
+                            continue
+                        iid = str(item.get("id") or "")
+                        if iid and iid in seen_ids:
+                            continue
+                        out.append(item)
+                        if iid:
+                            seen_ids.add(iid)
+                    return out
+
+                next_state = {
+                    "settings": dict(current["settings"]),
+                    "profiles": _merge_list(current["profiles"], candidate["profiles"]),
+                    "custom_games": _merge_list(current["custom_games"], candidate["custom_games"]),
+                    "psa_sessions": current["psa_sessions"],
+                    "calibration_history": current["calibration_history"],
+                    "challenge_records": sorted(
+                        _merge_list(current["challenge_records"], candidate["challenge_records"]),
+                        key=lambda r: (r.get("score", 0), r.get("headshot_pct", 0)),
+                        reverse=True,
+                    )[:30],
+                }
+            else:
+                next_state = candidate
+
+            encoded = json.dumps(next_state, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+            validated = self._decode(encoded)
+            self._atomic_write(validated)
+            return {
+                "profiles_count": len(validated["profiles"]),
+                "custom_games_count": len(validated["custom_games"]),
+                "challenges_count": len(validated["challenge_records"]),
+            }

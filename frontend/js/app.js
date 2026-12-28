@@ -32,6 +32,13 @@ window.SensApp = (function () {
 
   function onCs2Updated(info) {
     currentCs2 = info;
+    const pill = document.getElementById("globalBaselinePill");
+    if (pill && info && info.dpi && info.sensitivity) {
+      const yaw = info.m_yaw || 0.022;
+      const edpi = info.dpi * info.sensitivity;
+      const cm = info.cm_360 || (914.4 / (info.dpi * info.sensitivity * yaw));
+      pill.textContent = `${info.dpi} DPI × ${Number(info.sensitivity).toFixed(4)} · eDPI ${Math.round(edpi)} · ${Number(cm).toFixed(2)} cm/360°`;
+    }
     if (window.Arena3D && window.Arena3D.syncParams) {
       window.Arena3D.syncParams(info);
     }
@@ -72,6 +79,30 @@ window.SensApp = (function () {
         rawDot.className = "status-dot";
         rawText.textContent = "监听未启用";
       }
+
+      const env = st.mouse_env;
+      const envBadge = document.getElementById("mouseEnvBadge");
+      if (env && envBadge) {
+        if (!env.supported) {
+          envBadge.className = "badge badge-cyan";
+          envBadge.textContent = "指针检测跳过";
+          envBadge.title = env.advice || "";
+        } else if (env.healthy) {
+          envBadge.className = "badge badge-emerald";
+          envBadge.textContent = `Win 指针 ${env.pointer_speed}/20 · 无系统加速`;
+          envBadge.title = env.advice || "";
+        } else {
+          envBadge.className = "badge badge-amber";
+          const tags = [];
+          if (env.ep_precision_enabled) tags.push("已开加速");
+          if (!env.is_standard_speed) tags.push(`速度 ${env.pointer_speed}/20`);
+          envBadge.textContent = `⚠ 鼠标异常：${tags.join(" · ")}`;
+          envBadge.title = env.advice || "";
+        }
+      }
+      if (env && window.CalibratorView && window.CalibratorView.updateMouseEnv) {
+        window.CalibratorView.updateMouseEnv(env);
+      }
     } catch (_) {}
   }
 
@@ -80,6 +111,12 @@ window.SensApp = (function () {
       const btn = e.target.closest(".nav-item");
       if (!btn) return;
       switchView(btn.dataset.view);
+    });
+
+    document.getElementById("globalCopyCmdBtn")?.addEventListener("click", () => {
+      if (!currentCs2) return;
+      const cmd = `sensitivity ${currentCs2.sensitivity}; zoom_sensitivity_ratio ${currentCs2.zoom_ratio || 0.818933}; m_yaw ${currentCs2.m_yaw || 0.022}`;
+      SensAPI.copyText(cmd, " CS2 控制台命令");
     });
 
     document.getElementById("gameDetectSwitchBtn").addEventListener("click", () => {

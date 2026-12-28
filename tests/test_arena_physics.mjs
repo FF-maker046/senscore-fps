@@ -3,19 +3,25 @@ import assert from "node:assert/strict";
 
 import {
   WEAPONS,
+  WEAPON_ORDER,
   analyzeSprayBurst,
+  classifyFlickTrajectory,
   computeMouseDeltaDeg,
   computeSimulatedMouseDeltaDeg,
   diagnoseSensitivity,
   getRecoilOffsetAtShot,
+  stepPlayerMovement,
   summarizeCalibrationRounds,
 } from "../frontend/js/arena_3d/weapons.js";
 
 test("weapon spray patterns match magazine sizes", () => {
+  assert.deepEqual(WEAPON_ORDER, ["ak47", "m4a4", "m4a1s", "awp", "usps", "deagle"]);
   assert.equal(WEAPONS.ak47.pattern.length, 30);
   assert.equal(WEAPONS.m4a4.pattern.length, 30);
   assert.equal(WEAPONS.m4a1s.pattern.length, 20);
   assert.equal(WEAPONS.awp.pattern.length, 5);
+  assert.equal(WEAPONS.usps.pattern.length, 12);
+  assert.equal(WEAPONS.deagle.pattern.length, 7);
   // AK-47 经典先上扬再左拉再右拉
   assert.ok(WEAPONS.ak47.pattern[8][1] > 6.5, "AK-47 第 9 发应达到高点");
   assert.ok(WEAPONS.ak47.pattern[14][0] < -3.0, "AK-47 第 15 发应明显左偏");
@@ -205,4 +211,59 @@ test("computeSimulatedMouseDeltaDeg scales speed and simulates low-DPI quantizat
     }).dYawDeg;
   }
   assert.ok(Math.abs(totalYaw - 500 * 0.022) < 1e-9);
+});
+
+test("classifyFlickTrajectory distinguishes on_target, overshoot, undershoot and micro", () => {
+  assert.equal(
+    classifyFlickTrajectory([{ ts: 0, yawDeg: 0.4, pitchDeg: 0 }, { ts: 50, yawDeg: 0.1, pitchDeg: 0 }, { ts: 100, yawDeg: 0, pitchDeg: 0 }], 0, 0),
+    "micro"
+  );
+  assert.equal(
+    classifyFlickTrajectory(
+      [
+        { ts: 0, yawDeg: -10, pitchDeg: 0 },
+        { ts: 80, yawDeg: -4, pitchDeg: 0 },
+        { ts: 160, yawDeg: 1.5, pitchDeg: 0 },
+        { ts: 240, yawDeg: 0, pitchDeg: 0 },
+      ],
+      0,
+      0
+    ),
+    "overshoot"
+  );
+  assert.equal(
+    classifyFlickTrajectory(
+      [
+        { ts: 0, yawDeg: -12, pitchDeg: 0 },
+        { ts: 60, yawDeg: -5, pitchDeg: 0 },
+        { ts: 120, yawDeg: -4.8, pitchDeg: 0 },
+        { ts: 180, yawDeg: -4.7, pitchDeg: 0 },
+        { ts: 240, yawDeg: 0, pitchDeg: 0 },
+      ],
+      0,
+      0
+    ),
+    "undershoot"
+  );
+  assert.equal(
+    classifyFlickTrajectory(
+      [
+        { ts: 0, yawDeg: -10, pitchDeg: 0 },
+        { ts: 80, yawDeg: -4, pitchDeg: 0 },
+        { ts: 160, yawDeg: 0, pitchDeg: 0 },
+      ],
+      0,
+      0
+    ),
+    "on_target"
+  );
+});
+
+test("stepPlayerMovement applies counter-strafe braking faster than coast friction", () => {
+  const coast = { x: 0, z: 0, vx: 5.0, vz: 0, yawDeg: 0 };
+  const stop = { x: 0, z: 0, vx: 5.0, vz: 0, yawDeg: 0 };
+  stepPlayerMovement(coast, { left: false, right: false }, 0.05);
+  const res = stepPlayerMovement(stop, { left: true, right: false }, 0.05);
+  assert.equal(res.isCounterStrafing, true);
+  assert.ok(stop.vx < coast.vx, "反向急停应明显快于松键摩擦");
 });

@@ -471,6 +471,10 @@ def convert_sensitivity(
     src_hfov, src_vfov = compute_fov_pair(source_game.get("fov_type", "hfov"), src_fov_in, src_ar)
     dst_hfov, dst_vfov = compute_fov_pair(target_game.get("fov_type", "hfov"), dst_fov_in, dst_ar)
 
+    # 支持 PUBG FPP 指数曲线（deg/count = (FOV / 18000) * 10^(slider / 50)）
+    if source_game.get("curve") == "pubg_fpp":
+        src_deg_per_count = (src_fov_in / 18000.0) * (10.0 ** (src_sens / 50.0))
+        src_yaw = src_deg_per_count / src_sens
     src_basic = calc_basic_metrics(src_sens, src_dpi, src_yaw)
 
     if match_method == "360":
@@ -486,14 +490,24 @@ def convert_sensitivity(
 
     # 目标度/count = 源度/count * (源DPI / 目标DPI) * 视角匹配缩放倍率
     target_deg_per_count = src_sens * src_yaw * (src_dpi / dst_dpi) * scale_factor
-    target_sens = target_deg_per_count / dst_yaw
-    dst_basic = calc_basic_metrics(target_sens, dst_dpi, dst_yaw)
-
     decimals = int(target_game.get("sens_decimals", 4))
-    # 以理想目标距离为基准，只衡量游戏滑块离散化带来的误差。
     step = _require_positive(target_game.get("sens_step", 10 ** -decimals), "灵敏度步长")
-    stepped = max(1, math.floor(target_sens / step + 0.5)) * step
-    step_cm = 360.0 / (stepped * dst_yaw) / dst_dpi * CM_PER_INCH
+
+    if target_game.get("curve") == "pubg_fpp":
+        ratio_arg = (target_deg_per_count * 18000.0) / dst_fov_in
+        if ratio_arg <= 1.0:
+            raise ValueError("目标灵敏度过低，超出 PUBG 滑块可表示范围")
+        target_sens = 50.0 * math.log10(ratio_arg)
+        dst_yaw = target_deg_per_count / target_sens
+        stepped = max(1.0, min(100.0, float(math.floor(target_sens / step + 0.5) * step)))
+        step_deg = (dst_fov_in / 18000.0) * (10.0 ** (stepped / 50.0))
+        step_cm = (360.0 / step_deg / dst_dpi) * CM_PER_INCH
+    else:
+        target_sens = target_deg_per_count / dst_yaw
+        stepped = max(1, math.floor(target_sens / step + 0.5)) * step
+        step_cm = 360.0 / (stepped * dst_yaw) / dst_dpi * CM_PER_INCH
+
+    dst_basic = calc_basic_metrics(target_sens, dst_dpi, dst_yaw)
     display = f"{target_sens:.{decimals}f}"
     if float(display) == 0:
         display = f"{target_sens:.6g}"

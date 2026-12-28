@@ -10,18 +10,29 @@ import {
   CS2_VFOV_AWP_2X,
   CS2_VFOV_HIP,
   DEG_PER_PIXEL_1080P,
+  PLAYER_MAX_SPEED,
   WEAPON_ORDER,
   WEAPONS,
   analyzeSprayBurst,
+  classifyFlickTrajectory,
   computeSimulatedMouseDeltaDeg,
   diagnoseSensitivity,
   getRecoilOffsetAtShot,
+  stepPlayerMovement,
   summarizeCalibrationRounds,
 } from "./weapons.js";
 
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
 const SIM_DPI_PRESETS = [400, 800, 1600, 3200];
+const DEFAULT_CROSSHAIR = {
+  color: "#22ff77",
+  size: 7,
+  gap: 3,
+  thickness: 2,
+  dot: true,
+  dynamic: true,
+};
 
 export class Arena3DController {
   constructor() {
@@ -51,13 +62,40 @@ export class Arena3DController {
     // 模拟 DPI 亚计数残差累加器（还原低 DPI 阶梯颗粒感）
     this.dpiAccum = { x: 0, y: 0 };
 
+    // 准星定制（持久化 localStorage）
+    let savedCh = { ...DEFAULT_CROSSHAIR };
+    try {
+      const raw = JSON.parse(localStorage.getItem("senscore_crosshair") || "null");
+      if (raw && typeof raw === "object") savedCh = { ...savedCh, ...raw };
+    } catch (_) {}
+    this.crosshairCfg = savedCh;
+
     // 靶场状态
-    this.mode = "calibrate"; // "calibrate" | "spray" | "flick" | "tracking" | "awp_flick"
+    this.mode = "calibrate"; // "calibrate" | "spray" | "flick" | "tracking" | "awp_flick" | "challenge"
     this.weaponId = "ak47";
     this.wallDist = 15;
+    this.aspectSim = "auto"; // "auto" | "4:3" | "16:10"
+    this.theaterMode = false;
     this.showGuide = false;
     this.followRecoil = false;
     this.muted = false;
+
+    // 玩家走位与急停状态
+    this.moveKeys = { forward: false, back: false, left: false, right: false };
+    this.playerMove = { x: 0, z: 0, vx: 0, vz: 0, speed: 0, isAccurateStop: true };
+    this.lastMovingTs = 0;
+    this.stopShotsTotal = 0;
+    this.stopShotsAccurate = 0;
+
+    // 60 秒挑战模式状态
+    this.challengeActive = false;
+    this.challengeEndTs = 0;
+    this.challengeScore = 0;
+    this.challengeFinished = null;
+    this.lastKillTs = 0;
+
+    // PSA 靶场 AB 盲测状态
+    this.psaTrial = null;
 
     // 视角与武器物理
     this.camYawDeg = 0;
@@ -97,7 +135,18 @@ export class Arena3DController {
     this.calSummary = null;
     this.lastSprayReport = null;
     this.pendingRecSens = null;
-    this.flickStats = { kills: 0, overshoots: 0, undershoots: 0, headshots: 0, totalHits: 0, totalShots: 0 };
+    this.flickStats = {
+      kills: 0,
+      overshoots: 0,
+      undershoots: 0,
+      onTarget: 0,
+      micro: 0,
+      headshots: 0,
+      totalHits: 0,
+      totalShots: 0,
+      ttkSamples: [],
+    };
+    this.aimTrail = [];
     this.lastYawSign = 0;
     this.yawPeakPassedTarget = false;
     this.activeFlickTargetId = null;
@@ -139,6 +188,7 @@ export class Arena3DController {
     this._bindUIEvents();
     this._bindInputEvents();
     this._applyMode("calibrate", false);
+    this._applyCrosshairStyle();
     this._updateHud();
     this._drawScatterCanvas();
     this._updateDiagnosisUI();
@@ -155,6 +205,7 @@ export class Arena3DController {
           <p class="page-subtitle">离线模拟训练 · 先核对硬件 DPI，再用三轮扫射测试灵敏度</p>
         </div>
         <div class="header-actions">
+          <button class="btn btn-ghost" id="arenaTheaterBtn">↔ 宽屏沉浸</button>
           <button class="btn btn-ghost" id="arenaInspectBtn">检视枪模 (I)</button>
           <button class="btn btn-ghost" id="arenaClearBtn">清孔 / 重置统计</button>
           <button class="btn btn-ghost" id="arenaMuteBtn">🔊 音效开</button>
@@ -170,6 +221,7 @@ export class Arena3DController {
           <button class="seg-btn" data-mode="flick">人形靶拉枪</button>
           <button class="seg-btn" data-mode="tracking">移动跟枪</button>
           <button class="seg-btn cyan" data-mode="awp_flick">AWP 开镜甩狙</button>
+          <button class="seg-btn amber-seg" data-mode="challenge">⏱ 60秒挑战</button>
         </div>
 
         <div class="segmented" id="arenaWeaponSeg">
@@ -177,6 +229,8 @@ export class Arena3DController {
           <button class="seg-btn" data-w="m4a4">2 · M4A4</button>
           <button class="seg-btn" data-w="m4a1s">3 · M4A1-S</button>
           <button class="seg-btn cyan" data-w="awp">4 · AWP</button>
+          <button class="seg-btn" data-w="usps">5 · USP-S</button>
+          <button class="seg-btn" data-w="deagle">6 · 沙鹰</button>
         </div>
 
         <div class="segmented" id="arenaDistSeg">
@@ -186,8 +240,23 @@ export class Arena3DController {
         </div>
       </div>
 
+      <!-- PSA 同场 AB 盲测专属浮层 -->
+      <div class="psa-trial-bar hidden" id="arenaPsaBar">
+        <div class="psa-trial-info">
+          <span class="badge badge-cyan" id="arenaPsaRoundTag">PSA 第 1 / 7 轮 AB 盲测</span>
+          <span class="mono" id="arenaPsaCurrentText">当前试打：A 低敏</span>
+          <span class="card-hint">靶场内按 <kbd>Q</kbd> 秒切高低敏 · <kbd>Z</kbd> 选低敏 · <kbd>X</kbd> 选高敏</span>
+        </div>
+        <div class="row-inline">
+          <button class="btn btn-xs btn-cyan" id="arenaPsaToggleBtn">切换 A/B (Q)</button>
+          <button class="btn btn-xs btn-ghost" id="arenaPsaPickLowBtn">选低敏更稳 (Z)</button>
+          <button class="btn btn-xs btn-amber" id="arenaPsaPickHighBtn">选高敏更跟手 (X)</button>
+          <button class="btn btn-xs btn-rose" id="arenaPsaExitBtn">退出盲测</button>
+        </div>
+      </div>
+
       <!-- 主布局：3D 视口 + 右侧实时复盘调敏面板 -->
-      <div class="arena-main-grid">
+      <div class="arena-main-grid" id="arenaMainGrid">
         <div class="arena-stage" id="arenaStage">
           <canvas id="arenaCanvas"></canvas>
 
@@ -195,7 +264,7 @@ export class Arena3DController {
           <div class="arena-hud-top">
             <div class="hud-pill mono"><span id="hudWeapon">AK-47</span> · <strong id="hudAmmo">30 / 30</strong></div>
             <div class="hud-pill mono"><span id="hudDpiTag">DPI 800 (1:1)</span> · Sens <strong id="hudSens" style="color:var(--amber)">1.0000</strong> · eDPI <strong id="hudEdpi">800</strong> · <strong id="hudCm">51.95</strong> cm/360°</div>
-            <div class="hud-pill mono">爆头率 <strong id="hudHsRate" style="color:var(--emerald)">0%</strong> · 击杀 <strong id="hudKills">0</strong></div>
+            <div class="hud-pill mono"><span id="hudChallengeTag" class="hidden" style="color:#fde047;margin-right:6px">60.0s · 0分</span>爆头率 <strong id="hudHsRate" style="color:var(--emerald)">0%</strong> · 击杀 <strong id="hudKills">0</strong></div>
           </div>
 
           <!-- 压枪快捷调敏浮动提示 -->
@@ -230,9 +299,12 @@ export class Arena3DController {
 
           <!-- 底部快捷键提示条 -->
           <div class="arena-hud-bottom">
+            <span><kbd>WASD</kbd> 走位/急停</span>
+            <span><kbd>1-6</kbd> 切枪</span>
             <span><kbd>R</kbd> 换弹</span>
             <span><kbd>I</kbd> 检视</span>
             <span><kbd>Esc</kbd> 释放鼠标</span>
+            <span id="hudStopStat" class="mono">急停 --</span>
           </div>
 
           <!-- 预览时保留中心视野，点画面或按钮均可进入训练。 -->
@@ -308,17 +380,53 @@ export class Arena3DController {
 
           <div class="card">
             <div class="card-title-row" style="margin-bottom:8px">
-              <h2 class="card-title">辅助与开关</h2>
+              <h2 class="card-title">辅助、拉伸与准星</h2>
             </div>
             <div class="row-inline">
               <button class="btn btn-sm btn-ghost" id="arenaGuideBtn">压枪引导圈 (G)</button>
               <button class="btn btn-sm btn-ghost" id="arenaFollowBtn">准星随弹道 (F)</button>
             </div>
+            <div class="field mt-12" style="margin-top:9px">
+              <label for="arenaAspectSim">3D 视野拉伸模拟</label>
+              <select class="select mono" id="arenaAspectSim" style="padding:6px 9px;font-size:12px">
+                <option value="auto">原生画布比例 (无拉伸)</option>
+                <option value="4:3">4:3 拉伸 (如 1280×960)</option>
+                <option value="16:10">16:10 拉伸 (如 1680×1050)</option>
+              </select>
+            </div>
+            <details class="arena-controls" id="arenaCrosshairDetails">
+              <summary>CS2 准星定制</summary>
+              <div class="ch-editor">
+                <div class="row-inline" style="gap:5px">
+                  ${["#22ff77", "#22d3ee", "#facc15", "#ffffff", "#fb7185"]
+                    .map(
+                      (c) => `<button class="ch-swatch ${c === this.crosshairCfg.color ? "active" : ""}" data-ch-color="${c}" style="background:${c}" aria-label="准星颜色 ${c}"></button>`
+                    )
+                    .join("")}
+                </div>
+                <label>长度 <span class="mono" id="chSizeVal">${this.crosshairCfg.size}</span>
+                  <input type="range" id="chSize" min="3" max="16" step="1" value="${this.crosshairCfg.size}" />
+                </label>
+                <label>间距 <span class="mono" id="chGapVal">${this.crosshairCfg.gap}</span>
+                  <input type="range" id="chGap" min="0" max="12" step="1" value="${this.crosshairCfg.gap}" />
+                </label>
+                <label>粗细 <span class="mono" id="chThickVal">${this.crosshairCfg.thickness}</span>
+                  <input type="range" id="chThick" min="1" max="4" step="1" value="${this.crosshairCfg.thickness}" />
+                </label>
+                <div class="row-inline" style="justify-content:space-between;margin-top:4px">
+                  <label class="ch-check"><input type="checkbox" id="chDot" ${this.crosshairCfg.dot ? "checked" : ""} /> 中心点</label>
+                  <label class="ch-check"><input type="checkbox" id="chDyn" ${this.crosshairCfg.dynamic ? "checked" : ""} /> 移动扩散</label>
+                </div>
+                <button class="btn btn-xs btn-ghost" id="chCopyCmdBtn" style="width:100%;margin-top:6px">复制 CS2 准星命令</button>
+              </div>
+            </details>
             <details class="arena-controls">
               <summary>靶场快捷键</summary>
               <div>左键开火 · 右键切换 AWP 倍率</div>
-              <div>1–4 切枪 · I 检视 · R 换弹清孔</div>
-              <div>V 切换模拟 DPI · [ ] 微调灵敏度</div>
+              <div>WASD 走位与反向急停 (Counter-Strafe)</div>
+              <div>1–6 切枪（含 USP-S / 沙鹰） · I 检视</div>
+              <div>R 换弹清孔 · V 切换模拟 DPI · [ ] 微调</div>
+              <div>PSA 盲测：Q 切换 A/B · Z 选低 · X 选高</div>
               <div>E 采纳建议 · M 静音 · Esc 释放鼠标</div>
             </details>
           </div>
@@ -421,11 +529,12 @@ export class Arena3DController {
     if (!stage) return;
     const w = Math.max(320, stage.clientWidth || 860);
     const h = Math.max(240, stage.clientHeight || 520);
-    this.camera.aspect = w / h;
+    const aspect = this.aspectSim === "4:3" ? 4 / 3 : this.aspectSim === "16:10" ? 16 / 10 : w / h;
+    this.camera.aspect = aspect;
     this.camera.updateProjectionMatrix();
     this.viewCamera.aspect = w / h;
     this.viewCamera.updateProjectionMatrix();
-    this.previewCamera.aspect = w / h;
+    this.previewCamera.aspect = aspect;
     this.previewCamera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
     this.previewDirty = true;
@@ -466,6 +575,7 @@ export class Arena3DController {
       });
     });
 
+    document.getElementById("arenaTheaterBtn").addEventListener("click", () => this.toggleTheater());
     document.getElementById("arenaClearBtn").addEventListener("click", () => this._resetStats());
     document.getElementById("arenaInspectBtn").addEventListener("click", () => this._inspectWeapon());
     document.getElementById("arenaMuteBtn").addEventListener("click", () => this.toggleMute());
@@ -473,6 +583,55 @@ export class Arena3DController {
 
     document.getElementById("arenaGuideBtn").addEventListener("click", () => this.toggleGuide());
     document.getElementById("arenaFollowBtn").addEventListener("click", () => this.toggleFollowRecoil());
+
+    document.getElementById("arenaAspectSim").addEventListener("change", (e) => {
+      this.aspectSim = e.target.value;
+      this._resize();
+      window.SensAPI.toast(
+        this.aspectSim === "auto" ? "已恢复原生画面比例" : `已启用 ${this.aspectSim} 拉伸视野模拟`,
+        "ok"
+      );
+    });
+
+    document.querySelectorAll("[data-ch-color]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.crosshairCfg.color = btn.dataset.chColor;
+        document.querySelectorAll("[data-ch-color]").forEach((b) => b.classList.toggle("active", b === btn));
+        this._saveAndApplyCrosshair();
+      });
+    });
+    for (const [id, key, valId] of [
+      ["chSize", "size", "chSizeVal"],
+      ["chGap", "gap", "chGapVal"],
+      ["chThick", "thickness", "chThickVal"],
+    ]) {
+      document.getElementById(id).addEventListener("input", (e) => {
+        this.crosshairCfg[key] = Number(e.target.value);
+        document.getElementById(valId).textContent = e.target.value;
+        this._saveAndApplyCrosshair();
+      });
+    }
+    document.getElementById("chDot").addEventListener("change", (e) => {
+      this.crosshairCfg.dot = e.target.checked;
+      this._saveAndApplyCrosshair();
+    });
+    document.getElementById("chDyn").addEventListener("change", (e) => {
+      this.crosshairCfg.dynamic = e.target.checked;
+      this._saveAndApplyCrosshair();
+    });
+    document.getElementById("chCopyCmdBtn").addEventListener("click", () => {
+      const c = this.crosshairCfg;
+      const r = parseInt(c.color.slice(1, 3), 16);
+      const g = parseInt(c.color.slice(3, 5), 16);
+      const b = parseInt(c.color.slice(5, 7), 16);
+      const cmd = `cl_crosshairsize ${(c.size * 0.45).toFixed(1)}; cl_crosshairgap ${c.gap - 4}; cl_crosshairthickness ${(c.thickness * 0.5).toFixed(1)}; cl_crosshairdot ${c.dot ? 1 : 0}; cl_crosshaircolor 5; cl_crosshaircolor_r ${r}; cl_crosshaircolor_g ${g}; cl_crosshaircolor_b ${b}`;
+      window.SensAPI.copyText(cmd, " CS2 准星命令");
+    });
+
+    document.getElementById("arenaPsaToggleBtn").addEventListener("click", () => this._togglePsaSide());
+    document.getElementById("arenaPsaPickLowBtn").addEventListener("click", () => this._choosePsaSide("low"));
+    document.getElementById("arenaPsaPickHighBtn").addEventListener("click", () => this._choosePsaSide("high"));
+    document.getElementById("arenaPsaExitBtn").addEventListener("click", () => this.exitPsaTrial());
 
     const pushParam = (changes) => {
       this.syncParams(changes);
@@ -568,6 +727,7 @@ export class Arena3DController {
       if (overlay) overlay.classList.toggle("hidden", this.isLocked);
       if (!this.isLocked) {
         this.firing = false;
+        this.moveKeys = { forward: false, back: false, left: false, right: false };
         this._finalizeBurstIfReady();
       }
     });
@@ -588,6 +748,9 @@ export class Arena3DController {
       });
       this.camYawDeg -= dYawDeg;
       this.camPitchDeg = Math.max(-85, Math.min(85, this.camPitchDeg - dPitchDeg));
+      const now = performance.now();
+      this.aimTrail.push({ ts: now, yawDeg: this.camYawDeg, pitchDeg: this.camPitchDeg });
+      while (this.aimTrail.length > 0 && now - this.aimTrail[0].ts > 500) this.aimTrail.shift();
       this._trackFlickOvershoot(dYawDeg);
     });
 
@@ -617,10 +780,19 @@ export class Arena3DController {
       if (!this.isActiveView) return;
       if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
 
-      if (e.code === "Digit1") this.switchWeapon("ak47");
+      if (e.code === "KeyW") this.moveKeys.forward = true;
+      else if (e.code === "KeyS") this.moveKeys.back = true;
+      else if (e.code === "KeyA") this.moveKeys.left = true;
+      else if (e.code === "KeyD") this.moveKeys.right = true;
+      else if (e.code === "Digit1") this.switchWeapon("ak47");
       else if (e.code === "Digit2") this.switchWeapon("m4a4");
       else if (e.code === "Digit3") this.switchWeapon("m4a1s");
       else if (e.code === "Digit4") this.switchWeapon("awp");
+      else if (e.code === "Digit5") this.switchWeapon("usps");
+      else if (e.code === "Digit6") this.switchWeapon("deagle");
+      else if (e.code === "KeyQ" && this.psaTrial && !e.repeat) this._togglePsaSide();
+      else if (e.code === "KeyZ" && this.psaTrial && !e.repeat) this._choosePsaSide("low");
+      else if (e.code === "KeyX" && this.psaTrial && !e.repeat) this._choosePsaSide("high");
       else if (e.code === "KeyI" && !e.repeat) this._inspectWeapon();
       else if (e.code === "Escape" && this.previewTarget) this._previewHuman(false);
       else if (e.code === "KeyR") { this._finalizeBurstIfReady(); this._reload(); this._clearBulletHoles(); }
@@ -631,6 +803,13 @@ export class Arena3DController {
       else if (e.code === "KeyM") this.toggleMute();
       else if (e.code === "BracketLeft") this._nudgeSens(e.shiftKey ? -0.01 : -0.05);
       else if (e.code === "BracketRight") this._nudgeSens(e.shiftKey ? 0.01 : 0.05);
+    });
+
+    document.addEventListener("keyup", (e) => {
+      if (e.code === "KeyW") this.moveKeys.forward = false;
+      else if (e.code === "KeyS") this.moveKeys.back = false;
+      else if (e.code === "KeyA") this.moveKeys.left = false;
+      else if (e.code === "KeyD") this.moveKeys.right = false;
     });
   }
 
@@ -731,9 +910,10 @@ export class Arena3DController {
     const [title, tip, action] = {
       calibrate: ["三轮压枪定敏", "下拉扫射 8～15 发，松开后按 E 采纳建议。", "开始定敏"],
       spray: ["自由压枪墙", "选择靶距，按 G 查看压枪引导，按 R 换弹清孔。", "开始压枪"],
-      flick: ["人形靶拉枪", "在靶间转移准星，击倒 3 个靶后查看诊断。", "开始拉枪"],
-      tracking: ["移动跟枪", "持续追踪移动目标，尽量让准星保持在头部。", "开始跟枪"],
+      flick: ["人形靶拉枪", "在靶间转移准星，击倒 3 个靶后查看科学轨迹诊断。", "开始拉枪"],
+      tracking: ["移动跟枪", "持续追踪移动目标，可按 A/D 配合急停练习。", "开始跟枪"],
       awp_flick: ["AWP 开镜甩狙", "用右键切换倍率，瞄准目标后按左键射击。", "开始甩狙"],
+      challenge: ["60 秒限时挑战", "60 秒内尽可能多地精准爆头，成绩自动记入排行榜。", "开始 60 秒挑战"],
     }[mode];
     document.getElementById("arenaLockTitle").textContent = title;
     document.getElementById("arenaLockTip").textContent = tip;
@@ -753,6 +933,13 @@ export class Arena3DController {
     this._resetCalibration();
     this.camYawDeg = 0;
     this.camPitchDeg = 0;
+    this.playerMove = { x: 0, z: 0, vx: 0, vz: 0, speed: 0, isAccurateStop: true };
+    if (this.camera) this.camera.position.set(0, EYE_HEIGHT, 0);
+    this.challengeActive = false;
+    this.challengeScore = 0;
+    this.challengeFinished = null;
+    this.aimTrail = [];
+    document.getElementById("hudChallengeTag")?.classList.toggle("hidden", mode !== "challenge");
 
     if (mode === "calibrate") {
       if (this.weaponId === "awp") this.switchWeapon("ak47");
@@ -763,7 +950,6 @@ export class Arena3DController {
       this.targets[0].alive = false;
       this.targets[1].alive = false;
       this.targets[2].alive = false;
-      // 定敏模式默认关闭引导圈，测出真实手部压枪习惯
       if (this.showGuide) this.toggleGuide();
     } else if (mode === "spray") {
       this.rangeEnv.sprayWallGroup.position.z = -this.wallDist;
@@ -772,7 +958,7 @@ export class Arena3DController {
       this.targets[2].group.visible = false;
       this.targets[1].alive = false;
       this.targets[2].alive = false;
-    } else if (mode === "flick") {
+    } else if (mode === "flick" || mode === "challenge") {
       this._spawnFlickTargets();
     } else if (mode === "tracking") {
       this.targets[0].reset(0, -16, 400);
@@ -914,7 +1100,24 @@ export class Arena3DController {
     this.pendingRecSens = null;
     this.calRounds = [];
     this.calSummary = null;
-    this.flickStats = { kills: 0, overshoots: 0, undershoots: 0, headshots: 0, totalHits: 0, totalShots: 0 };
+    this.flickStats = {
+      kills: 0,
+      overshoots: 0,
+      undershoots: 0,
+      onTarget: 0,
+      micro: 0,
+      headshots: 0,
+      totalHits: 0,
+      totalShots: 0,
+      ttkSamples: [],
+    };
+    this.aimTrail = [];
+    this.stopShotsTotal = 0;
+    this.stopShotsAccurate = 0;
+    this.challengeActive = false;
+    this.challengeScore = 0;
+    this.challengeFinished = null;
+    this.lastKillTs = 0;
     this.lastYawSign = 0;
     this.yawPeakPassedTarget = false;
     this.hasBurstAnchor = false;
@@ -1065,12 +1268,22 @@ export class Arena3DController {
     }
 
     this.lastShotTs = now;
+    if (this.mode === "challenge" && !this.challengeActive && !this.challengeFinished) {
+      this.challengeActive = true;
+      this.challengeEndTs = now + 60000;
+      this.lastKillTs = now;
+    }
     if (this.inspectStartTs !== null) {
       this.inspectStartTs = null;
       this._poseWeapon(now);
     }
     this.ammo -= 1;
     this.flickStats.totalShots += 1;
+
+    if (this.lastMovingTs > 0 && now - this.lastMovingTs < 450) {
+      this.stopShotsTotal += 1;
+      if (this.playerMove.isAccurateStop) this.stopShotsAccurate += 1;
+    }
 
     // 起枪第 1 发记录基准锚点
     const shotIdx = this.sprayIndex;
@@ -1111,8 +1324,11 @@ export class Arena3DController {
 
     this.audio.playShot(this.weaponId);
 
-    // 先按扣扳机时的开镜状态取散布，再自动退镜。
-    const spread = w.hasScope && this.scopeLevel === 0 ? w.hipInaccuracyDeg : w.inaccuracyDeg;
+    const baseSpread = w.hasScope && this.scopeLevel === 0 ? w.hipInaccuracyDeg : w.inaccuracyDeg;
+    const movePenalty = this.playerMove.isAccurateStop
+      ? 0
+      : (w.moveInaccuracyDeg || 2.0) * Math.min(1, this.playerMove.speed / PLAYER_MAX_SPEED);
+    const spread = baseSpread + movePenalty;
     if (w.hasScope && this.scopeLevel > 0) {
       this.scopeLevel = 0;
       this._applyCameraFov();
@@ -1169,9 +1385,27 @@ export class Arena3DController {
           if (target.hp <= 0) {
             target.alive = false;
             this.flickStats.kills += 1;
-            if (this.mode === "flick" || this.mode === "awp_flick") {
-              if (this.yawPeakPassedTarget) this.flickStats.overshoots += 1;
-              else this.flickStats.undershoots += 1;
+            let flickKind = "on_target";
+            if (this.mode === "flick" || this.mode === "awp_flick" || this.mode === "challenge") {
+              const dx = target.group.position.x - this.camera.position.x;
+              const dz = target.group.position.z - this.camera.position.z;
+              const dy = EYE_HEIGHT - this.camera.position.y;
+              const targetYaw = Math.atan2(-dx, -dz) * RAD2DEG;
+              const targetPitch = Math.atan2(dy, Math.hypot(dx, dz)) * RAD2DEG;
+              flickKind = classifyFlickTrajectory(this.aimTrail, targetYaw, targetPitch);
+              if (flickKind === "overshoot") this.flickStats.overshoots += 1;
+              else if (flickKind === "undershoot") this.flickStats.undershoots += 1;
+              else if (flickKind === "on_target") this.flickStats.onTarget += 1;
+              else this.flickStats.micro += 1;
+              if (this.lastKillTs > 0) {
+                const ttk = Math.min(4000, Math.max(80, now - this.lastKillTs));
+                this.flickStats.ttkSamples.push(ttk);
+              }
+              this.lastKillTs = now;
+              this.aimTrail = [];
+            }
+            if (this.mode === "challenge" && this.challengeActive) {
+              this.challengeScore += (isHead ? 120 : 100) + (flickKind === "on_target" ? 25 : 0);
             }
             this._updateDiagnosisUI();
             const modeRevision = this.modeRevision;
@@ -1180,7 +1414,12 @@ export class Arena3DController {
               if (this.modeRevision !== modeRevision || target.alive || target.spawnTime !== spawnTime) return;
               this.previewDirty = true;
               if (this.mode === "spray" && target.id === 0) target.reset(3.2, -this.wallDist + 0.5, 100);
-              else if (this.mode === "flick" || this.mode === "awp_flick" || this.mode === "tracking") this._respawnSingleTarget(target);
+              else if (
+                this.mode === "flick" ||
+                this.mode === "awp_flick" ||
+                this.mode === "tracking" ||
+                this.mode === "challenge"
+              ) this._respawnSingleTarget(target);
             }, this.mode === "tracking" ? 300 : 120);
           }
         }
@@ -1376,6 +1615,20 @@ export class Arena3DController {
       finalActs.classList.toggle("hidden", !this.calSummary);
     }
 
+    if (this.mode === "challenge" && this.challengeFinished) {
+      const f = this.challengeFinished;
+      badge.className = "badge badge-emerald";
+      badge.textContent = "挑战完成";
+      body.className = "notice emerald";
+      body.innerHTML = `<strong>本局得分 ${f.score} 分</strong>（击杀 ${f.kills}）<br/>命中率 <span class="mono">${f.accuracy_pct}%</span> · 爆头率 <span class="mono">${f.headshot_pct}%</span> · 一次到位 <span class="mono">${f.on_target_pct}%</span> · 均 TTK <span class="mono">${Math.round(f.avg_ttk_ms)}ms</span><br/>成绩已写入「手感库」排行榜。`;
+      btn.textContent = "再战一局 (60s)";
+      btn.classList.remove("hidden");
+      btn.onclick = () => this._applyMode("challenge", false);
+      return;
+    } else if (btn.onclick) {
+      btn.onclick = null;
+    }
+
     // 优先显示 3 轮完成后的最终黄金总结
     if (this.calSummary) {
       badge.className = "badge badge-emerald";
@@ -1418,7 +1671,11 @@ export class Arena3DController {
       badge.className = flickDiag.direction === "keep" ? "badge badge-emerald" : "badge badge-cyan";
       badge.textContent = flickDiag.direction === "keep" ? "拉枪稳定" : flickDiag.direction === "lower" ? "拉枪过冲" : "拉枪欠冲";
       body.className = flickDiag.direction === "keep" ? "notice emerald" : "notice amber";
-      body.innerHTML = `<strong>${window.SensAPI.esc(flickDiag.summary)}</strong><br/>${window.SensAPI.esc(flickDiag.detail)}`;
+      const avgTtk =
+        this.flickStats.ttkSamples && this.flickStats.ttkSamples.length > 0
+          ? Math.round(this.flickStats.ttkSamples.reduce((a, b) => a + b, 0) / this.flickStats.ttkSamples.length)
+          : null;
+      body.innerHTML = `<strong>${window.SensAPI.esc(flickDiag.summary)}</strong><br/>${window.SensAPI.esc(flickDiag.detail)}${avgTtk ? `<br/>平均击杀耗时 (TTK)：<span class="mono">${avgTtk} ms</span>` : ""}`;
       if (flickDiag.direction === "keep") {
         this.pendingRecSens = null;
         btn.classList.add("hidden");
@@ -1500,6 +1757,20 @@ export class Arena3DController {
     set("hudCm", cm360.toFixed(2));
     set("hudHsRate", `${hsRate}%`);
     set("hudKills", String(this.flickStats.kills));
+    const stopEl = document.getElementById("hudStopStat");
+    if (stopEl) {
+      if (this.stopShotsTotal > 0) {
+        const pct = Math.round((this.stopShotsAccurate / this.stopShotsTotal) * 100);
+        stopEl.textContent = `急停精准 ${pct}%`;
+      } else {
+        stopEl.textContent = "急停 --";
+      }
+    }
+    const chlTag = document.getElementById("hudChallengeTag");
+    if (chlTag && this.mode === "challenge") {
+      const remain = this.challengeActive ? Math.max(0, (this.challengeEndTs - performance.now()) / 1000) : (this.challengeFinished ? 0 : 60);
+      chlTag.textContent = `${remain.toFixed(1)}s · ${this.challengeScore}分`;
+    }
 
     // 更新右侧体感与颗粒度状态条
     const feelEl = document.getElementById("arenaDpiFeelInfo");
@@ -1624,6 +1895,38 @@ export class Arena3DController {
       this._updateHud();
     }
 
+    // 60 秒挑战赛倒计时结束结算
+    if (this.mode === "challenge" && this.challengeActive) {
+      if (ts >= this.challengeEndTs) {
+        this._finishChallenge();
+      } else {
+        const chlTag = document.getElementById("hudChallengeTag");
+        if (chlTag) chlTag.textContent = `${Math.max(0, (this.challengeEndTs - ts) / 1000).toFixed(1)}s · ${this.challengeScore}分`;
+      }
+    }
+
+    // WASD 走位与反向急停（仅锁定鼠标时生效，不按键静止在原点）
+    if (this.isLocked && !this.previewTarget) {
+      const stepState = {
+        x: this.playerMove.x,
+        z: this.playerMove.z,
+        vx: this.playerMove.vx,
+        vz: this.playerMove.vz,
+        yawDeg: this.camYawDeg,
+      };
+      const mv = stepPlayerMovement(stepState, this.moveKeys, dt);
+      if (mv.speed > 0 || this.playerMove.speed > 0) {
+        this.playerMove.x = stepState.x;
+        this.playerMove.z = stepState.z;
+        this.playerMove.vx = stepState.vx;
+        this.playerMove.vz = stepState.vz;
+        this.playerMove.speed = mv.speed;
+        this.playerMove.isAccurateStop = mv.isAccurateStop;
+        if (!mv.isAccurateStop) this.lastMovingTs = ts;
+        this.camera.position.set(stepState.x, EYE_HEIGHT, stepState.z);
+      }
+    }
+
     // 按住左键自动连发
     if (this.firing && this.isLocked && w.auto && !this.reloading) {
       this._tryFire();
@@ -1688,9 +1991,14 @@ export class Arena3DController {
       if (this.sensBannerTimer <= 0) document.getElementById("arenaSensToast")?.classList.add("hidden");
     }
 
-    // 跟随弹道准星偏移
+    // 跟随弹道准星偏移 + 移动/开火动态扩散
     const ch = document.getElementById("arenaCrosshair");
     if (ch) {
+      const dynExpand = this.crosshairCfg.dynamic
+        ? (this.playerMove.isAccurateStop ? 0 : Math.min(12, this.playerMove.speed * 2.2)) +
+          Math.min(8, this.weaponRecoilPitch * 60)
+        : 0;
+      ch.style.setProperty("--ch-gap", `${(this.crosshairCfg.gap + dynExpand).toFixed(1)}px`);
       if (this.followRecoil) {
         const off = this._projectOffsetToScreen(this.recoilYawDeg, this.recoilPitchDeg);
         ch.style.transform = `translate(calc(-50% + ${off.x.toFixed(1)}px), calc(-50% + ${off.y.toFixed(1)}px))`;
@@ -1720,6 +2028,142 @@ export class Arena3DController {
       this.renderer.clearDepth();
       this.renderer.render(this.viewScene, this.viewCamera);
     }
+  }
+
+  toggleTheater() {
+    this.theaterMode = !this.theaterMode;
+    document.getElementById("arenaMainGrid")?.classList.toggle("theater", this.theaterMode);
+    const btn = document.getElementById("arenaTheaterBtn");
+    if (btn) btn.textContent = this.theaterMode ? "⤡ 退出宽屏" : "↔ 宽屏沉浸";
+    this._resize();
+  }
+
+  _saveAndApplyCrosshair() {
+    try {
+      localStorage.setItem("senscore_crosshair", JSON.stringify(this.crosshairCfg));
+    } catch (_) {}
+    this._applyCrosshairStyle();
+  }
+
+  _applyCrosshairStyle() {
+    const ch = document.getElementById("arenaCrosshair");
+    if (!ch) return;
+    const c = this.crosshairCfg;
+    ch.style.setProperty("--ch-color", c.color);
+    ch.style.setProperty("--ch-size", `${c.size}px`);
+    ch.style.setProperty("--ch-gap", `${c.gap}px`);
+    ch.style.setProperty("--ch-thick", `${c.thickness}px`);
+    const dot = ch.querySelector(".ch-dot");
+    if (dot) dot.style.display = c.dot ? "block" : "none";
+  }
+
+  async _finishChallenge() {
+    this.challengeActive = false;
+    this.firing = false;
+    if (document.pointerLockElement) document.exitPointerLock?.();
+    const totalShots = Math.max(1, this.flickStats.totalShots);
+    const totalHits = Math.max(0, this.flickStats.totalHits);
+    const flickTotal = this.flickStats.overshoots + this.flickStats.undershoots + this.flickStats.onTarget;
+    const avgTtk =
+      this.flickStats.ttkSamples.length > 0
+        ? this.flickStats.ttkSamples.reduce((a, b) => a + b, 0) / this.flickStats.ttkSamples.length
+        : 0;
+    const payload = {
+      score: this.challengeScore,
+      kills: this.flickStats.kills,
+      accuracy_pct: Number(((totalHits / totalShots) * 100).toFixed(1)),
+      headshot_pct: totalHits > 0 ? Number(((this.flickStats.headshots / totalHits) * 100).toFixed(1)) : 0,
+      on_target_pct: flickTotal > 0 ? Number(((this.flickStats.onTarget / flickTotal) * 100).toFixed(1)) : 0,
+      avg_ttk_ms: Math.round(avgTtk),
+      dpi: this.params.dpi,
+      sensitivity: this.params.sensitivity,
+      cm_360: Number((914.4 / (this.params.dpi * this.params.sensitivity * this.params.m_yaw)).toFixed(2)),
+      weapon_id: this.weaponId,
+    };
+    this.challengeFinished = payload;
+    this._updateDiagnosisUI();
+    this._showSensToast(`⏱ 挑战结束！得分 ${payload.score} 分`, 4.0);
+    try {
+      await window.SensAPI.post("/api/arena/challenges", payload);
+      if (window.ProfilesView && window.ProfilesView.reload) window.ProfilesView.reload();
+    } catch (_) {}
+  }
+
+  startPsaTrial(cfg) {
+    this.psaTrial = { ...cfg, activeSide: "low" };
+    this._applyMode("flick", false);
+    this.syncParams({ dpi: cfg.dpi, m_yaw: cfg.mYaw, sensitivity: cfg.low.sensitivity });
+    this._renderPsaTrialBar();
+    window.SensApp?.switchView("view-arena");
+    this._showSensToast(`PSA R${cfg.roundNumber}: A 低敏 (${cfg.low.sensitivity.toFixed(4)}) · 按 Q 秒切`, 3.0);
+  }
+
+  _renderPsaTrialBar() {
+    const bar = document.getElementById("arenaPsaBar");
+    if (!bar) return;
+    if (!this.psaTrial) {
+      bar.classList.add("hidden");
+      return;
+    }
+    const t = this.psaTrial;
+    bar.classList.remove("hidden");
+    const isLow = t.activeSide === "low";
+    const cur = isLow ? t.low : t.high;
+    document.getElementById("arenaPsaRoundTag").textContent = `PSA 第 ${t.roundNumber} / ${t.totalRounds} 轮 AB 盲测`;
+    document.getElementById("arenaPsaCurrentText").textContent = `当前：${isLow ? "A 低敏" : "B 高敏"} (${cur.sensitivity.toFixed(4)} / ${cur.cm_360}cm)`;
+    document.getElementById("arenaPsaToggleBtn").textContent = isLow ? "切至 B 高敏 (Q)" : "切至 A 低敏 (Q)";
+  }
+
+  _togglePsaSide() {
+    if (!this.psaTrial) return;
+    this.psaTrial.activeSide = this.psaTrial.activeSide === "low" ? "high" : "low";
+    const cur = this.psaTrial.activeSide === "low" ? this.psaTrial.low : this.psaTrial.high;
+    this.params.sensitivity = cur.sensitivity;
+    const el = document.getElementById("arenaSensInput");
+    if (el) el.value = cur.sensitivity;
+    this._updateHud();
+    this._renderPsaTrialBar();
+    this._showSensToast(
+      `当前试打 ${this.psaTrial.activeSide === "low" ? "A 低敏" : "B 高敏"}: ${cur.sensitivity.toFixed(4)}`,
+      1.8
+    );
+  }
+
+  async _choosePsaSide(side) {
+    if (!this.psaTrial) return;
+    const cb = this.psaTrial.onChoose;
+    if (typeof cb === "function") {
+      const next = await cb(side);
+      if (next && !next.is_finished && next.round) {
+        this.psaTrial = {
+          ...this.psaTrial,
+          roundNumber: next.round.round_number,
+          totalRounds: next.round.total_rounds,
+          low: next.round.low,
+          high: next.round.high,
+          activeSide: "low",
+        };
+        this.params.sensitivity = next.round.low.sensitivity;
+        const el = document.getElementById("arenaSensInput");
+        if (el) el.value = next.round.low.sensitivity;
+        this._updateHud();
+        this._renderPsaTrialBar();
+        this._showSensToast(`已进入第 ${next.round.round_number} 轮 · 当前 A 低敏 ${next.round.low.sensitivity.toFixed(4)}`, 2.4);
+      } else {
+        this.exitPsaTrial(true);
+      }
+    }
+  }
+
+  exitPsaTrial(returnToPsa = false) {
+    const exitCb = this.psaTrial?.onExit;
+    this.psaTrial = null;
+    this._renderPsaTrialBar();
+    if (returnToPsa) {
+      if (document.pointerLockElement) document.exitPointerLock?.();
+      window.SensApp?.switchView("view-psa");
+    }
+    if (typeof exitCb === "function") exitCb();
   }
 
   onViewActive(active) {

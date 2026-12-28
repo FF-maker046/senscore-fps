@@ -418,3 +418,62 @@ class RawInputMonitor:
 
 
 raw_input_monitor = RawInputMonitor()
+
+
+SPI_GETMOUSE = 0x0003
+SPI_GETMOUSESPEED = 0x0070
+
+
+def inspect_windows_mouse_env() -> Dict[str, Any]:
+    """只读检测 Windows 指针速度（标准 6/11 为 10）与「提高指针精确度」鼠标加速状态。"""
+    if sys.platform != "win32":
+        return {
+            "supported": False,
+            "pointer_speed": None,
+            "is_standard_speed": True,
+            "ep_precision_enabled": False,
+            "raw_thresholds": None,
+            "healthy": True,
+            "advice": "当前平台非 Windows，已跳过系统指针环境检测。",
+        }
+    try:
+        user32 = ctypes.windll.user32
+        user32.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.c_void_p, wintypes.UINT]
+        user32.SystemParametersInfoW.restype = wintypes.BOOL
+
+        speed = ctypes.c_int(0)
+        ok_speed = bool(user32.SystemParametersInfoW(SPI_GETMOUSESPEED, 0, ctypes.byref(speed), 0))
+        mouse_params = (ctypes.c_int * 3)(0, 0, 0)
+        ok_accel = bool(user32.SystemParametersInfoW(SPI_GETMOUSE, 0, ctypes.byref(mouse_params), 0))
+
+        ptr_speed = int(speed.value) if ok_speed else None
+        ep_enabled = bool(mouse_params[2] != 0) if ok_accel else False
+        is_std_speed = (ptr_speed == 10) if ptr_speed is not None else True
+
+        issues: list[str] = []
+        if ep_enabled:
+            issues.append("检测到已开启「提高指针精确度」（Windows 鼠标加速），部分非 Raw Input 场景会导致甩枪速度不稳定，建议关闭。")
+        if ptr_speed is not None and ptr_speed != 10:
+            issues.append(f"当前 Windows 指针速度为 {ptr_speed}/20（非标准 6/11 即 10/20），建议调回第 6 格保持 1:1 无缩放。")
+
+        healthy = len(issues) == 0
+        advice = "Windows 指针环境健康（6/11 标准无缩放，已关闭系统鼠标加速）。" if healthy else " ".join(issues)
+        return {
+            "supported": True,
+            "pointer_speed": ptr_speed,
+            "is_standard_speed": is_std_speed,
+            "ep_precision_enabled": ep_enabled,
+            "raw_thresholds": [int(mouse_params[0]), int(mouse_params[1]), int(mouse_params[2])] if ok_accel else None,
+            "healthy": healthy,
+            "advice": advice,
+        }
+    except Exception as exc:
+        return {
+            "supported": False,
+            "pointer_speed": None,
+            "is_standard_speed": True,
+            "ep_precision_enabled": False,
+            "raw_thresholds": None,
+            "healthy": True,
+            "advice": f"无法读取系统鼠标参数：{exc}",
+        }

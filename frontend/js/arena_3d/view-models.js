@@ -463,6 +463,88 @@ function addFlash(root, tip, silenced) {
   return { muzzleFlash, flashMat };
 }
 
+function addUsps({ metal: p, grip, mag }) {
+  // USP-S 消音战术手枪（独立短握柄 + 滑套 + 长圆柱消音器）
+  grip.loft(
+    rubber,
+    "y",
+    [
+      [-148, 0, -24, 34, 52],
+      [-115, 0, -30, 38, 56],
+      [-65, 0, -38, 40, 58],
+      [-20, 0, -44, 42, 62],
+    ],
+    10,
+    true
+  );
+  // 下机匣与扳机护圈
+  p.box(dark, [0, -14, -142], [38, 30, 224], 5);
+  p.box(dark, [0, -48, -94], [14, 7, 74], 2);
+  p.box(body, [0, -32, -130], [14, 32, 8], 2);
+  p.link(steel, [0, -43, -84], [0, -22, -88], 4, 4);
+  // 金属滑套
+  p.box(steel, [0, 14, -148], [36, 36, 232], 4);
+  p.box(black, [0, 18, -124], [38, 12, 54], 2);
+  for (const s of sides) {
+    for (let z = -66; z > -104; z -= 8) p.box(dark, [18.5 * s, 14, z], [2, 24, 4], 1);
+    p.box(dark, [19 * s, 2, -162], [3, 6, 42], 1);
+  }
+  // 缺口照门与准星
+  p.box(black, [0, 36, -54], [24, 10, 14], 2);
+  p.box(cream, [0, 37, -48], [5, 5, 2]);
+  p.box(black, [0, 36, -248], [8, 12, 12], 1.5);
+  p.box(cream, [0, 38, -242], [4, 4, 2]);
+  // 标志性长消音器
+  p.tube(black, [0, 14, -398], 18, 250, "z", 22);
+  p.tube(dark, [0, 14, -278], 19, 18, "z", 22);
+  p.tube(steel, [0, 14, -520], 19, 6, "z", 22);
+  // 独立可动弹匣
+  mag.box(dark, [0, -90, -34], [28, 114, 42], 3, [0.18, 0, 0]);
+  mag.box(black, [0, -148, -24], [32, 12, 48], 3);
+  return { tip: [0, 14, -526], frontZ: -110, wide: false };
+}
+
+function addDeagle({ metal: p, grip, mag }) {
+  const chrome = 0xc5ced6,
+    brushed = 0x9aa6b2;
+  // 沙漠之鹰大口径手枪（宽厚三角枪管 + 亮银拉丝滑套 + 粗壮握柄）
+  grip.loft(
+    rubber,
+    "y",
+    [
+      [-156, 0, -24, 44, 64],
+      [-118, 0, -30, 48, 68],
+      [-68, 0, -38, 50, 72],
+      [-22, 0, -45, 52, 74],
+    ],
+    10,
+    true
+  );
+  // 粗壮亮银下机匣与扳机护圈
+  p.box(brushed, [0, -14, -172], [48, 36, 268], 5);
+  p.box(dark, [0, -54, -104], [18, 9, 86], 2);
+  p.box(body, [0, -34, -146], [18, 38, 10], 2);
+  p.link(black, [0, -48, -94], [0, -24, -98], 5, 5);
+  // 标志性三角形重枪管与滑套
+  p.box(chrome, [0, 22, -214], [46, 48, 250], 5);
+  p.box(chrome, [0, 22, -92], [50, 48, 116], 5);
+  p.box(dark, [0, 48, -220], [22, 6, 232], 1.5);
+  p.tube(black, [0, 24, -344], 13, 14, "z", 16);
+  for (const s of sides) {
+    for (let z = -60; z > -106; z -= 9) p.box(dark, [25.5 * s, 22, z], [2.5, 30, 4], 1);
+    p.box(black, [23.5 * s, 28, -220], [2.5, 8, 148], 1);
+    pin(p, s * 24, -14, -124, 4);
+  }
+  // 瞄具
+  p.box(black, [0, 52, -58], [28, 11, 16], 2);
+  p.box(black, [0, 53, -320], [10, 14, 16], 2);
+  p.box(orange, [0, 55, -312], [5, 5, 2]);
+  // 独立大口径弹匣
+  mag.box(dark, [0, -96, -34], [36, 122, 50], 3, [0.16, 0, 0]);
+  mag.box(black, [0, -158, -24], [40, 14, 56], 3);
+  return { tip: [0, 24, -352], frontZ: -116, wide: false };
+}
+
 export function createWeaponViewModel(weaponId) {
   const root = new THREE.Group();
   root.name = weaponId;
@@ -470,7 +552,15 @@ export function createWeaponViewModel(weaponId) {
   const finishes = viewFinishes();
   const parts = { root, finishes, metal: new Parts(), grip: new Parts(), mag: new Parts(), wood: new Parts() };
   const shape =
-    weaponId === "ak47" ? addAk(parts) : weaponId === "awp" ? addAwp(parts) : addM4(parts, weaponId === "m4a1s");
+    weaponId === "ak47"
+      ? addAk(parts)
+      : weaponId === "awp"
+      ? addAwp(parts)
+      : weaponId === "usps"
+      ? addUsps(parts)
+      : weaponId === "deagle"
+      ? addDeagle(parts)
+      : addM4(parts, weaponId === "m4a1s");
   for (const [name, label, u, v] of [
     ["metal", "金属件", 0.006, 0.006],
     ["grip", "复合材料", 0.009, 0.009],
@@ -486,6 +576,6 @@ export function createWeaponViewModel(weaponId) {
   const muzzleAnchor = new THREE.Object3D();
   muzzleAnchor.position.set(...shape.tip);
   root.add(muzzleAnchor);
-  const flash = addFlash(root, shape.tip, weaponId === "m4a1s");
+  const flash = addFlash(root, shape.tip, weaponId === "m4a1s" || weaponId === "usps");
   return { root, muzzleAnchor, magazine, poseArms, ...flash };
 }
